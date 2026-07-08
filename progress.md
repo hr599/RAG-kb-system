@@ -146,10 +146,10 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 | # | DoD 条目 | 实际结果 | 证据 |
 |---|---|---|---|
-| 1 | manifest ≥1000 行 | ✅ **1180+ 份** | cninfo 755 + arxiv 199 + github 200 + office_synth 26+（用可用源补足 SEC/国标/Enron 受限缺口） |
-| 2 | SHA256 去重生效 | ✅ | 全链路对账抽样 20 份 sha256 零差异（MinIO 原始层 ↔ PG manifest）；`test_ingest_core` 6 用例 |
-| 3 | 五类模拟用户 ACL | ✅ | `acl_seed` 实跑：5 用户、来源→组映射正确（finance/legal/rd/general）、classification 0/2≈91%/9% |
-| 4 | 每连接器断点续传 | ✅ | 多连接器 `--resume` 实测续传：github 50→200、cninfo 20→755、arxiv 100→199 |
+| 1 | manifest ≥1000 行 | ✅ **1239 份** | cninfo 775 + arxiv 204 + github 200 + office_synth 60（用可用源补足 SEC/国标/Enron 受限缺口） |
+| 2 | SHA256 去重生效 | ✅ | 全链路对账抽样 50 份 sha256 零差异（MinIO 原始层 ↔ PG manifest）；`test_ingest_core` 6 用例 |
+| 3 | 五类模拟用户 ACL | ✅ | `acl_seed` 实跑：5 用户、**ACL 100% 覆盖**（1239/1239）、来源→组映射正确、classification 0/2≈91%/9% |
+| 4 | 每连接器断点续传 | ✅ | 多连接器 `--resume` 实测续传：github 50→200、cninfo 20→775、arxiv 100→204 |
 
 **数据层（PG）**：SQLAlchemy 2.0 ORM（`ingest/models.py`，6 张表）+ Alembic 迁移（`0001_init_schema.py`）。
 离线生成 PG DDL 验证：`gen_random_uuid()` / `TEXT[]` / `INET` / `BIGSERIAL` / FK CASCADE 全部正确，与设计文档 §3.3 一致。
@@ -165,11 +165,12 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 **真实拉取实测记录（2026-07-09）**：
 - Docker 栈起 PG+MinIO+Redis+LiteLLM，`alembic upgrade head` 在真 PG 建出 6 表
-- 4 个连接器实测可用并入库 1180+ 份：cninfo 755 / arxiv 199 / github 200 / office_synth（进行中）
+- 4 个连接器实测可用并入库 1239 份：cninfo 775 / arxiv 204 / github 200 / office_synth 60
 - 3 个连接器本机网络受限（代码保留）：sec_edgar（www.sec.gov 对本机 IP 403）、govstandards（PDF 加密查看器）、enron（cmu.edu 不可达）
 - arXiv OAI 端点已迁移至 `oaipmh.arxiv.org/oai`（旧 export.arxiv.org/oai2 301），set 用 `cs` 非 `cs.AI`
-- 对账抽样 20 份（每源 5 份）sha256 零差异，MinIO 原始层与 PG manifest 严格一致
-- acl_seed 实跑：970 份赋权，classification 分布 {0:884, 2:86}，5 用户就位
+- 对账抽样 50 份（随机）sha256 零差异，MinIO 原始层与 PG manifest 严格一致
+- acl_seed 实跑：1239 份全部赋权（ACL 覆盖率 100%），classification 分布 {0:1124, 2:115}，5 用户就位
+- 已提交 git（commit `2135457`，33 文件 +3208 行）
 
 ---
 
@@ -179,7 +180,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 - **内容**：7 类数据源连接器；MinIO `raw/` 目录约定；PG `documents`/`chunks` 表 DDL；SHA256 去重；模拟 ACL 赋权（5 类用户）。
 - **DoD**：manifest 表 ≥1000 行 ✅（实拉 1180+）、去重生效 ✅、五类模拟用户 ACL 就位 ✅、每个连接器有断点续传 ✅。
 - **实测**：4 源可用（cninfo/arxiv/github/office_synth）、3 源网络受限（sec_edgar/govstandards/enron，连接器代码保留待代理环境）。
-- **遗留**：cninfo fetch 的 limit 在 resume 跨页场景有越界（已修，多拉无害）；office_synth 完成后需补跑一次 acl_seed 给新增文档赋权。
+- **遗留**：cninfo fetch 的 limit 在 resume 跨页场景有越界（已修，多拉无害）。ACL 已 100% 覆盖，无遗留收尾项。
 
 ### M2 解析达产（W2–W5）
 - **内容**：双路解析路由（fast/native/VLM/mail/direct）；MinerU worker 云上跑（AutoDL 4090，约 ¥30/2-3h）；Chunking 六规则（parent-child）；失败处理（parse_failures 表）。

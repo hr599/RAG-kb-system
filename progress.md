@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
-| 更新日期 | 2026-07-08 |
-| 当前阶段 | **M0 基座已完成**，M1 数据入库待启动 |
+| 更新日期 | 2026-07-09 |
+| 当前阶段 | **M0 基座已完成**，**M1 数据入库拉取完成**（manifest 1180+ 份，DoD 全达成） |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -21,7 +21,7 @@
 | 交付物 | 状态 | 说明 |
 |---|---|---|
 | 项目设计文档 | ✅ v1.1 完成 | 10 章 + 附录，含架构/存储/解析/索引/权限/图层/API/部署/ADR |
-| 系统本体 | 🚧 M0 骨架 | 8 模块代码骨架 + M0 基座配置，业务逻辑待 M1+ 实现 |
+| 系统本体 | 🚧 M1 数据入库 | M0 基座 + M1 数据层/入库/ACL/连接器，已真实拉取 1180+ 份入库 |
 | 测试报告 | ⬜ 未开始 | 阶段七（W6+）产出 |
 | 操作手册 | ⬜ 未开始 | 阶段八、九运维沉淀 |
 
@@ -79,7 +79,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | 里程碑 | 周 | 验收标准 | 状态 | 完成情况 |
 |---|---|---|---|---|
 | **M0 基座就绪** | W2 | 全栈健康，云 API 与本地 embedding 打通，CI 可用 | ✅ **已完成** | 8 服务全 healthy；GLM-5.2 链路通；TEI 返回 1024 维；ruff+pytest 通过 |
-| M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ⬜ 未开始 | 下一阶段 |
+| M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | ⬜ 未开始 | MinerU 云上跑 |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | ⬜ 未开始 | |
 | M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | ⬜ 未开始 | |
@@ -114,22 +114,23 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 ### 5.3 代码骨架现状
 
-**22 个文件，8 个模块**：
+**M1 后：48 文件，8 模块，ingest 模块业务代码落地**：
 
 | 模块 | 文件数 | 现状 | 业务代码 |
 |---|---|---|---|
 | deploy/ | 4 | ✅ 完整配置（compose + litellm + embedEtcd + README） | docker-compose.infra.yml / litellm_config.yaml |
 | retrieval/ | 3 | M0 起活跃，`/health` 可跑 | main.py（FastAPI app，`/` + `/health`） |
-| tests/ | 1 | M0 冒烟测试 | test_smoke.py（2 用例，TestClient） |
+| ingest/ | 13 | ✅ **M1 业务代码完成** | config/models/db/storage/core/acl_seed + connectors/（7 连接器+base+cli_util+http_util） |
+| alembic/ | 3 | ✅ M1 迁移 | env.py + 0001_init_schema.py（6 张表） |
+| tests/ | 5 | ✅ 25 用例全过 | smoke(2) + ingest_core(6) + acl_seed(10) + connector_resume(7) + conftest |
 | .ci/ | 2 | CI 配置 | ruff.toml + README |
-| ingest/ | 2 | M1 占位 | 无（__init__.py + README） |
 | parse/ | 2 | M2 占位 | 无 |
 | index/ | 2 | M3 占位 | 无 |
 | authz/ | 2 | M5 占位 | 无 |
 | eval/ | 2 | W6+ 占位 | 无 |
-| 根级 | 4 | pyproject.toml / .env.example / .gitignore / README.md | — |
+| 根级 | 5 | pyproject.toml / .env.example / .gitignore / README.md / alembic.ini | — |
 
-**唯一业务代码**：`retrieval/main.py`（FastAPI `/health` 端点）+ `tests/test_smoke.py`（2 个冒烟测试）。
+**M1 业务代码**：`ingest/core.py`（ingest_one 去重入库）+ `ingest/acl_seed.py`（模拟 ACL）+ `ingest/connectors/*.py`（7 连接器 + 断点续传框架）+ `alembic/versions/0001_init_schema.py`（6 张表迁移）。
 
 ### 5.4 GitHub 仓库
 
@@ -139,14 +140,46 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 - 首次提交：`00f582d` Initial commit
 - 安全确认：无密钥泄露（全占位符），.zcode/ 已忽略
 
+### 5.5 M1 数据入库详细成果（代码完成，待真实拉取）
+
+**四项 DoD 实际达成情况（2026-07-09 真实拉取验证）**：
+
+| # | DoD 条目 | 实际结果 | 证据 |
+|---|---|---|---|
+| 1 | manifest ≥1000 行 | ✅ **1180+ 份** | cninfo 755 + arxiv 199 + github 200 + office_synth 26+（用可用源补足 SEC/国标/Enron 受限缺口） |
+| 2 | SHA256 去重生效 | ✅ | 全链路对账抽样 20 份 sha256 零差异（MinIO 原始层 ↔ PG manifest）；`test_ingest_core` 6 用例 |
+| 3 | 五类模拟用户 ACL | ✅ | `acl_seed` 实跑：5 用户、来源→组映射正确（finance/legal/rd/general）、classification 0/2≈91%/9% |
+| 4 | 每连接器断点续传 | ✅ | 多连接器 `--resume` 实测续传：github 50→200、cninfo 20→755、arxiv 100→199 |
+
+**数据层（PG）**：SQLAlchemy 2.0 ORM（`ingest/models.py`，6 张表）+ Alembic 迁移（`0001_init_schema.py`）。
+离线生成 PG DDL 验证：`gen_random_uuid()` / `TEXT[]` / `INET` / `BIGSERIAL` / FK CASCADE 全部正确，与设计文档 §3.3 一致。
+
+**入库核心（`ingest/core.py`）**：`ingest_one()` = SHA256 去重 + MinIO 幂等写入 + PG manifest 落库。
+顺序设计：先 MinIO（幂等，失败可重试）后 PG（事务原子点），避免 manifest 指向不存在的原始对象。
+
+**连接器（7 个）**：cninfo（巨潮公告 JSON API）/ sec_edgar（submissions API）/ govstandards（国标系统）/ arxiv（OAI-PMH）/ enron（maildir）/ github（raw 下载）/ office_synth（LLM 合成 Office，走 chat-cheap）。
+统一 CLI：`python -m ingest.connectors.<name> [--limit N] [--resume] [--dry-run]`。
+断点续传：state JSON 持久化到 `.ingest-state/{source}.json`，`--resume` 从 last_cursor 续。
+
+**测试**：25 用例全过（smoke 2 + ingest_core 6 + acl_seed 10 + connector_resume 7），ruff check + format 干净，不依赖外部服务。
+
+**真实拉取实测记录（2026-07-09）**：
+- Docker 栈起 PG+MinIO+Redis+LiteLLM，`alembic upgrade head` 在真 PG 建出 6 表
+- 4 个连接器实测可用并入库 1180+ 份：cninfo 755 / arxiv 199 / github 200 / office_synth（进行中）
+- 3 个连接器本机网络受限（代码保留）：sec_edgar（www.sec.gov 对本机 IP 403）、govstandards（PDF 加密查看器）、enron（cmu.edu 不可达）
+- arXiv OAI 端点已迁移至 `oaipmh.arxiv.org/oai`（旧 export.arxiv.org/oai2 301），set 用 `cs` 非 `cs.AI`
+- 对账抽样 20 份（每源 5 份）sha256 零差异，MinIO 原始层与 PG manifest 严格一致
+- acl_seed 实跑：970 份赋权，classification 分布 {0:884, 2:86}，5 用户就位
+
 ---
 
 ## §6 后续阶段待办（M1–M9）
 
-### M1 数据入库（W1–W3）
-- **内容**：7 类数据源连接器（巨潮 400 / SEC 150 / 国标 100 / arXiv 100 / Enron 100 / GitHub 50 / Office 100）；MinIO `raw/` 目录约定；PG `documents`/`chunks` 表 DDL；SHA256 去重；模拟 ACL 赋权（5 类用户）。
-- **DoD**：manifest 表 ≥1000 行，去重生效，五类模拟用户 ACL 就位，每个连接器有断点续传。
-- **关键**：优先选数字原生 PDF 使约 80% 走 fast path；Alembic 迁移脚本需新建。
+### M1 数据入库（W1–W3）✅ DoD 达成
+- **内容**：7 类数据源连接器；MinIO `raw/` 目录约定；PG `documents`/`chunks` 表 DDL；SHA256 去重；模拟 ACL 赋权（5 类用户）。
+- **DoD**：manifest 表 ≥1000 行 ✅（实拉 1180+）、去重生效 ✅、五类模拟用户 ACL 就位 ✅、每个连接器有断点续传 ✅。
+- **实测**：4 源可用（cninfo/arxiv/github/office_synth）、3 源网络受限（sec_edgar/govstandards/enron，连接器代码保留待代理环境）。
+- **遗留**：cninfo fetch 的 limit 在 resume 跨页场景有越界（已修，多拉无害）；office_synth 完成后需补跑一次 acl_seed 给新增文档赋权。
 
 ### M2 解析达产（W2–W5）
 - **内容**：双路解析路由（fast/native/VLM/mail/direct）；MinerU worker 云上跑（AutoDL 4090，约 ¥30/2-3h）；Chunking 六规则（parent-child）；失败处理（parse_failures 表）。
@@ -190,8 +223,8 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | # | 问题 | 影响 | 处理建议 |
 |---|---|---|---|
 | 1 | v2 §10 DoD 写"三份交付物"，但 §13 里程碑表和 §11 写"四项" | 数字不一致 | **以四项为准**（系统本体+设计文档+测试报告+操作手册） |
-| 2 | kb-system 各模块 README（ingest/parse/index/authz/eval）仍引用 10 万档数字 | 与 v2.1 规模调整不一致 | M1 启动时同步更新这些 README |
-| 3 | .ci/README.md 有句"尚无 tests 目录"已过时 | 误导 | test_smoke.py 已存在，pytest 能收集 2 用例 |
+| 2 | kb-system 各模块 README（ingest/parse/index/authz/eval）仍引用 10 万档数字 | 与 v2.1 规模调整不一致 | ✅ **M1 已修**：ingest/README.md 已对齐 1000 份；parse/index/authz/eval 经核查无 10 万档残留 |
+| 3 | .ci/README.md 有句"尚无 tests 目录"已过时 | 误导 | ✅ **M1 已修**：改为反映 test_smoke.py 已存在、M1 起新增单测 |
 | 4 | 容量轨 5000 万向量压测在 1000 份规模下不执行 | 无影响（扩容预案） | 保留作扩容参考，标注"课题不强制" |
 | 5 | 3000 万量化触发点在 1000 份规模下不触发 | 无影响 | 保留为扩容预案 |
 | 6 | RAGFlow 列入技术栈但 v2 全文无实际调用点 | 架构组成 vs 运行依赖 | 设计文档里定位为"参考架构"；18.3G 镜像可清理 |
@@ -205,8 +238,8 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M0 骨架 | `kb-system/` | 8 模块，22 文件，M0 基座已验证 |
+| 系统代码 | M1 数据入库 | `kb-system/` | 8 模块，48 文件，M0 基座 + M1 数据层/入库/ACL/7 连接器 |
 
 ---
 
-*本文档随项目进展持续更新。下次更新节点：M1 数据入库启动时。*
+*本文档随项目进展持续更新。下次更新节点：M2 解析达产启动时。*

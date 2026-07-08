@@ -57,6 +57,9 @@ deploy/data/
 data/
 volumes/
 
+# ── 入库连接器断点续传 state（M1，ingest_state_dir）────────────
+.ingest-state/
+
 # ── 模型缓存（TEI / MinerU 本地下载权重）──────────────────────
 deploy/models/
 *.bin

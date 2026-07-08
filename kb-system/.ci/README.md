@@ -42,8 +42,7 @@ jobs:
         run: uv run pytest
 ```
 
-> M0 阶段仓库根尚无 `tests/`，pytest 会报"no tests collected"但不失败（exit 0）。
-> 首个单测随 M1 业务代码引入。
+> M0 起已有 `tests/test_smoke.py`（2 用例）；M1 起新增入库/ACL/连接器单测（见 `tests/`）。
 
 ## 阶段七：检索质量门禁（v2 §8.2，W6+ 接入）
 

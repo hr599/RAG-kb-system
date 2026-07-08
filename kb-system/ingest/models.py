@@ -1,0 +1,202 @@
+"""SQLAlchemy 2.0 ORM 模型（设计文档 §3.3）。
+
+六张表，对应四层存储中的「结构化层」（PostgreSQL）：
+    documents       文档 manifest，单一真值源（§3.3.1）
+    chunks          切片，parent-child 结构（§3.3.2）
+    doc_acl         文档级 ACL（§3.3.3）
+    user_groups     用户-组归属（§3.3.3）
+    audit_log       审计日志，只追加（§3.3.4）
+    parse_failures  解析失败分类（§3.3.5）
+
+注意：UUID/ARRAY 为 PostgreSQL 专有类型；Alembic 迁移针对 PG 方言。
+单测若用 sqlite，需经 Base.metadata 在 sqlite 上建表（sqlite 无原生 ARRAY/UUID，
+SQLAlchemy 会回退到 VARCHAR/JSON），仅用于验证 ORM 逻辑，不验证 PG 方言。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from uuid import UUID, uuid4
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    Uuid,
+    func,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.types import JSON
+
+# 跨方言类型适配：
+# - Uuid（SQLAlchemy 2.0 内置）：PG 渲染为原生 UUID，sqlite 渲染为 CHAR(32)，
+#   并自动处理 Python UUID 对象的 bind/result 转换。
+# - TextArrayType：PG 用 ARRAY(Text)，sqlite 回退到 JSON（原生支持 list）。
+# 这样 ORM 既能在生产 PG 上用强类型，又能在 sqlite 单测库上建表跑逻辑。
+# PG 方言正确性（gen_random_uuid / UUID[] 等）靠 alembic 迁移在真 PG 上验证。
+TextArrayType = ARRAY(Text).with_variant(JSON(), "sqlite")
+
+
+class Base(DeclarativeBase):
+    """声明式基类。所有模型继承自此。"""
+
+
+class Document(Base):
+    """文档 manifest（§3.3.1）——单一真值源。
+
+    sha256 UNIQUE 实现天然去重；acl_version 是三层 ACL 第 3 层兜底校验
+    缓存 key 的一部分，bump 即失效（§6.1）；status 驱动异步管线流转。
+    """
+
+    __tablename__ = "documents"
+
+    # 应用层用 uuid4 生成默认值（跨方言）；迁移脚本里另保留 PG 的 gen_random_uuid() server_default 供 raw SQL
+    doc_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    uri: Mapped[str | None] = mapped_column(Text)
+    mime: Mapped[str | None] = mapped_column(Text)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    tenant_id: Mapped[str] = mapped_column(
+        Text, nullable=False, default="default", server_default="default"
+    )
+    # 0 普通 / 1 重要 / 2 核心（分类分级前置）
+    classification: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default="0"
+    )
+    acl_groups: Mapped[list[str]] = mapped_column(TextArrayType, nullable=False, default=list)
+    acl_version: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=1, server_default="1"
+    )
+    # ingested→parsed→chunked→indexed | failed
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="ingested", server_default="ingested"
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    parent_uri: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    chunks: Mapped[list[Chunk]] = relationship(
+        back_populates="document", cascade="all, delete-orphan"
+    )
+    acl_entries: Mapped[list[DocAcl]] = relationship(
+        back_populates="document", cascade="all, delete-orphan"
+    )
+
+    def __repr__(self) -> str:
+        return f"<Document doc_id={self.doc_id} sha256={self.sha256[:8]}… source={self.source} status={self.status}>"
+
+
+class Chunk(Base):
+    """切片（§3.3.2）——parent-child 结构，命中 child、回填 parent 上下文（§5.1）。"""
+
+    __tablename__ = "chunks"
+    __table_args__ = (Index("ix_chunks_doc_id", "doc_id"),)
+
+    chunk_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    doc_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("documents.doc_id", ondelete="CASCADE"), nullable=False
+    )
+    parent_chunk_id: Mapped[UUID | None] = mapped_column(Uuid)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    token_count: Mapped[int | None] = mapped_column(Integer)
+    # text/table/figure/code
+    chunk_type: Mapped[str] = mapped_column(
+        Text, nullable=False, default="text", server_default="text"
+    )
+    md_uri: Mapped[str] = mapped_column(Text, nullable=False)
+    indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    document: Mapped[Document] = relationship(back_populates="chunks")
+
+
+class DocAcl(Base):
+    """文档级 ACL（§3.3.3）。第 3 层兜底校验联查本表与 user_groups。"""
+
+    __tablename__ = "doc_acl"
+
+    doc_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("documents.doc_id", ondelete="CASCADE"), primary_key=True
+    )
+    group_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    # 1=读
+    perm: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=1, server_default="1")
+
+    document: Mapped[Document] = relationship(back_populates="acl_entries")
+
+
+class UserGroup(Base):
+    """用户-组归属（§3.3.3）。模拟组织架构的数据基础。"""
+
+    __tablename__ = "user_groups"
+
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    group_id: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
+class AuditLog(Base):
+    """审计日志（§3.3.4）。只追加；按月分区；≥6 个月在线 + 归档 MinIO。
+
+    M1 仅建表结构，写入逻辑在 M5（安全验收）落地。
+    """
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    user_id: Mapped[str | None] = mapped_column(Text)
+    # query/view_doc/export/acl_change/admin_op
+    action: Mapped[str | None] = mapped_column(Text)
+    query_text: Mapped[str | None] = mapped_column(Text)
+    retrieved_chunk_ids: Mapped[list[UUID] | None] = mapped_column(
+        ARRAY(Uuid).with_variant(JSON(), "sqlite")
+    )
+    answer_sha256: Mapped[str | None] = mapped_column(String(64))
+    model: Mapped[str | None] = mapped_column(Text)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    client_ip: Mapped[str | None] = mapped_column(Text)  # INET 在 sqlite 无对应，用 Text 兼容
+    denied: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+
+
+class ParseFailure(Base):
+    """解析失败分类（§3.3.5）。每日汇总进人工复核队列；失败率 >3% 暂停批处理。
+
+    M1 仅建表结构，写入逻辑在 M2（解析达产）落地。
+    """
+
+    __tablename__ = "parse_failures"
+
+    doc_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("documents.doc_id", ondelete="CASCADE"), primary_key=True
+    )
+    # encrypted_pdf / corrupted / oversized / timeout / unknown
+    error_class: Mapped[str] = mapped_column(Text, nullable=False)
+    error_msg: Mapped[str | None] = mapped_column(Text)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    first_failed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    last_failed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+__all__ = [
+    "AuditLog",
+    "Base",
+    "Chunk",
+    "DocAcl",
+    "Document",
+    "ParseFailure",
+    "UserGroup",
+]

@@ -1,0 +1,59 @@
+# ════════════════════════════════════════════════════════════════════
+# LiteLLM 双轨配置（v2 §1.2 / 设计文档 §9.1）
+# 业务代码永远只认逻辑模型名：chat-main / chat-cheap / embed-main
+# 私有化切换时仅改 chat-main 的 backend 为 vLLM，业务代码零改动。
+#
+# ── 密钥安全 ────────────────────────────────────────────────────────
+# 本文件不含任何真实密钥，全部用 os.environ/<NAME> 占位。
+# 真实 ZHIPU_API_KEY 从宿主环境变量注入，启动方式见 deploy/README.md。
+# ════════════════════════════════════════════════════════════════════
+
+model_list:
+  # ── chat-main：主对话模型（检索生成、问答）──────────────────────
+  # 开发期走智谱云 API（只跑公开语料，禁真实企业数据）
+  # 生产期切 vLLM/Qwen3-32B-FP8（见文末切换示例）
+  - model_name: chat-main
+    litellm_params:
+      model: openai/glm-5.2                       # 智谱 OpenAI 兼容格式
+      api_base: https://open.bigmodel.cn/api/paas/v4
+      api_key: os.environ/ZHIPU_API_KEY
+
+  # ── chat-cheap：批处理任务（contextual retrieval、实体抽取）─────
+  - model_name: chat-cheap
+    litellm_params:
+      model: openai/glm-4-flash                   # Flash 档低成本，批处理用
+      api_base: https://open.bigmodel.cn/api/paas/v4
+      api_key: os.environ/ZHIPU_API_KEY
+
+  # ── embed-main：embedding（第一天私有化，指向本地 TEI）─────────
+  # 切私有化时无需改动（BGE-M3 开发期即自托管）
+  - model_name: embed-main
+    litellm_params:
+      model: openai/bge-m3           # OpenAI 兼容格式指向本地 TEI
+      api_base: http://tei-embed:80/v1
+
+# ── 全局设置：虚拟 key + 预算 + 审计 ────────────────────────────────
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+# ── Redis 语义缓存（降低重复查询的 LLM 成本）────────────────────────
+litellm_settings:
+  cache: true
+  cache_params:
+    type: redis
+    host: redis
+    port: 6379
+
+# ────────────────────────────────────────────────────────────────────
+# 私有化切换示例（W10+，生产期覆盖 chat-main 即可）：
+#
+#   - model_name: chat-main
+#     litellm_params:
+#       model: hosted_vllm/qwen3-32b
+#       api_base: http://vllm:8000/v1
+#       api_key: os.environ/INTERNAL_KEY
+#       custom_llm_provider: openai
+#
+# 影子评估门禁（v2 §9.2）：私有栈 faithfulness 与 answer relevancy
+# ≥ 云基线的 90%，拒答正确率不降，否则暂缓切换。
+# ────────────────────────────────────────────────────────────────────

@@ -1,0 +1,67 @@
+# ── Python ─────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ── 虚拟环境（uv 默认 .venv；poetry 默认 .venv / venv）─────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── 测试 / 类型检查 / 覆盖率 ───────────────────────────────────
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+
+# ── 密钥与本地配置（绝不入库）──────────────────────────────────
+.env
+.env.*
+!.env.example
+.envrc
+!.envrc.example
+*.pem
+*.key
+
+# ── IDE ────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ── 数据卷 / 本地持久化（docker-compose 挂载点）────────────────
+deploy/data/
+data/
+volumes/
+
+# ── 模型缓存（TEI / MinerU 本地下载权重）──────────────────────
+deploy/models/
+*.bin
+*.safetensors
+
+# ── 日志 ───────────────────────────────────────────────────────
+*.log
+logs/

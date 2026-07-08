@@ -1,0 +1,11 @@
+# embedEtcd.yaml —— Milvus standalone 嵌入式 etcd 配置（v2 §1.1）
+# 官方 standalone compose 标准配置：此文件须挂载到容器 /milvus/configs/embedEtcd.yaml
+# 缺失该文件会导致 InitEtcdServer 空指针 panic。
+
+listen-client-urls: http://0.0.0.0:2379
+advertise-client-urls: http://0.0.0.0:2379
+listen-peer-urls: http://0.0.0.0:2380
+initial-advertise-peer-urls: http://0.0.0.0:2380
+initial-cluster: default=http://0.0.0.0:2380
+initial-cluster-token: etcd-cluster
+data-dir: /var/lib/milvus/etcd

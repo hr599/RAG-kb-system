@@ -1,0 +1,211 @@
+# ════════════════════════════════════════════════════════════════════
+# kb-system 基础设施栈（开发期单机，v2 §1.1 / 设计文档 §9.1）
+# 硬件基线：1 台服务器，64GB+ RAM、1–2×RTX 4090、2TB NVMe
+# 生产期换 K8s，服务定义可复用。
+# 启动：docker compose -f deploy/docker-compose.infra.yml up -d
+# ════════════════════════════════════════════════════════════════════
+
+# 用 .env（仓库根）注入密钥与连接信息
+# 环境变量约定见 .env.example
+
+services:
+  # ─────────────────────────── PostgreSQL ───────────────────────────
+  # manifest / ACL / 血缘 / 审计（v2 §2.2、§6.1、§6.4）
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-kb}
+      POSTGRES_USER: ${POSTGRES_USER:-kb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kb} -d ${POSTGRES_DB:-kb}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────── Redis ────────────────────────────────
+  # Celery broker + LiteLLM 语义缓存（v2 §1.1、§1.2）
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────────── MinIO ────────────────────────────────
+  # 原始层 + 解析层（v2 §2.2）
+  minio:
+    image: minio/minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # 控制台
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─────────────────────── Elasticsearch ────────────────────────────
+  # BM25 + ik 中文分词 + 易变 ACL（v2 §4.2）
+  # 首次启动后需安装 ik 分词器，见 deploy/README.md
+  elasticsearch:
+    image: elasticsearch:8.14.0
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=true
+      - ELASTIC_PASSWORD=${ELASTICSEARCH_PASSWORD:-change-me}
+      - "ES_JAVA_OPTS=-Xms2g -Xmx2g"
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "curl -s -u elastic:${ELASTICSEARCH_PASSWORD:-change-me} http://localhost:9200/_cluster/health | grep -q '\"status\":\"\\(green\\|yellow\\)\"'"
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ─────────────────────────── Milvus ───────────────────────────────
+  # dense+sparse 混合检索（v2 §4.1）
+  # standalone 模式，内嵌 etcd + minio；生产期换 cluster（K8s helm）
+  milvus:
+    image: milvusdb/milvus:v2.4-latest
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_USE_EMBED: "true"
+      ETCD_DATA_DIR: /var/lib/milvus/etcd
+      ETCD_CONFIG_PATH: /milvus/configs/embedEtcd.yaml
+      COMMON_STORAGETYPE: local
+      # embed etcd 模式下须显式配置 minio 路径（否则 InitEtcdServer 后元数据写入失败）
+      MINIO_ADDRESS: minio:9000
+      MINIO_BUCKET_NAME: milvus-bucket
+      MINIO_ROOT_PATH: files
+    ports:
+      - "19530:19530"   # gRPC
+      - "9091:9091"     # metrics / health
+    volumes:
+      - milvus_data:/var/lib/milvus
+      - ./embedEtcd.yaml:/milvus/configs/embedEtcd.yaml:ro   # embed etcd 配置（缺失会 panic）
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    depends_on:
+      minio:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ─────────────────────────── LiteLLM ──────────────────────────────
+  # LLM 网关，双轨切换唯一开关点（v2 §1.2）
+  # 业务代码永远只认 chat-main / chat-cheap / embed-main
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    restart: unless-stopped
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-sk-internal-change-me}
+      # 智谱 API key：必须从宿主环境变量注入，:? 表示未设置则启动报错（防呆）
+      - ZHIPU_API_KEY=${ZHIPU_API_KEY:?启动前请在宿主 export ZHIPU_API_KEY（见 deploy/README.md）}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    ports:
+      - "4000:4000"     # LiteLLM proxy API
+    healthcheck:
+      # litellm 镜像无 curl，用 python 探活（/health/liveliness 返回 200 即存活）
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:4000/health/liveliness', timeout=3)"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ─────────────────────── TEI (Embedding) ──────────────────────────
+  # BGE-M3（1024 维 dense+sparse），第一天私有化（v2 §0.1 关键决策）
+  tei-embed:
+    image: ghcr.io/huggingface/text-embeddings-inference:latest
+    restart: unless-stopped
+    command: ["--model-id", "BAAI/bge-m3", "--port", "80"]
+    ports:
+      - "8080:80"
+    volumes:
+      - tei_data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  # ─────────────────────── TEI (Reranker) ───────────────────────────
+  # bge-reranker-v2-m3（v2 §0.1；后期可换 Qwen3-Reranker）
+  tei-rerank:
+    image: ghcr.io/huggingface/text-embeddings-inference:latest
+    restart: unless-stopped
+    command: ["--model-id", "BAAI/bge-reranker-v2-m3", "--port", "80"]
+    ports:
+      - "8081:80"
+    volumes:
+      - tei_rerank_data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:80/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+# RAGFlow 按官方 compose 另起，接入同一 ES/MinIO/Redis 实例
+# （改其 service_conf.yaml 指向外部组件，避免双份存储）—— 见 deploy/README.md
+
+volumes:
+  pg_data:
+  redis_data:
+  minio_data:
+  es_data:
+  milvus_data:
+  tei_data:
+  tei_rerank_data:

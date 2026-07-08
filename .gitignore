@@ -1,0 +1,37 @@
+# ── ZCode 工作区元数据（会话 plan 等，不公开）──────────────────
+.zcode/
+
+# ── 通用（根目录兜底，kb-system/.gitignore 已覆盖子目录）────────
+__pycache__/
+*.py[cod]
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── 密钥与本地配置 ────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+.envrc
+*.pem
+*.key
+
+# ── IDE ───────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# ── 数据卷 / 模型 / 日志 ──────────────────────────────────────
+deploy/data/
+data/
+*.log
+logs/
+*.bin
+*.safetensors

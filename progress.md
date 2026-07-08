@@ -1,0 +1,212 @@
+# 项目进度跟踪 —— 企业海量文档智能知识管理系统（基于 RAG）
+
+| 项 | 内容 |
+|---|---|
+| 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
+| 更新日期 | 2026-07-08 |
+| 当前阶段 | **M0 基座已完成**，M1 数据入库待启动 |
+| 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
+| 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
+
+---
+
+## §1 项目概览
+
+### 1.1 课题目标
+
+针对企业海量文档管理需求，开发 AI 知识管理系统，实现多源文档智能解析、高效搜索、权限管理、安全管控，解决文档检索效率低、知识分散的问题。
+
+### 1.2 四项交付物
+
+| 交付物 | 状态 | 说明 |
+|---|---|---|
+| 项目设计文档 | ✅ v1.1 完成 | 10 章 + 附录，含架构/存储/解析/索引/权限/图层/API/部署/ADR |
+| 系统本体 | 🚧 M0 骨架 | 8 模块代码骨架 + M0 基座配置，业务逻辑待 M1+ 实现 |
+| 测试报告 | ⬜ 未开始 | 阶段七（W6+）产出 |
+| 操作手册 | ⬜ 未开始 | 阶段八、九运维沉淀 |
+
+### 1.3 三阶段边界（16 周紧凑基线）
+
+```
+MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16）
+基座+数据+解析+索引   检索+权限+评估        图层+私有化+上线
+```
+
+### 1.4 规模调整说明（v2.1）
+
+原 v2 按 **10 万份语料**规划。实际执行因课题交付在本地笔记本（RTX 4050 Laptop 6G 显存、C 盘空间有限）上进行，**开发期语料降为 1000 份**：
+
+| 项 | 原计划 | 调整后 |
+|---|---|---|
+| 语料规模 | 10 万份 | 1000 份 |
+| MinerU 解析 | 本地 4090，7-10 天 | AutoDL 云租 4090，约 ¥30 / 2-3 小时 |
+| embedding/reranker | 本地 4090 | 本地 4050 6G（已验证可跑） |
+| 磁盘需求 | ~350-500 GB | ~5 GB |
+| 质量门禁 | recall@10≥0.90 等 | **不变**（质量标准与文档量无关） |
+
+---
+
+## §2 技术栈总览
+
+| 层 | 选型 | 实际配置 | 部署 |
+|---|---|---|---|
+| LLM 网关 | LiteLLM | `chat-main`=GLM-5.2 / `chat-cheap`=GLM-4-Flash / `embed-main`=BGE-M3 | Docker |
+| Embedding | BGE-M3（1024维 dense+sparse） | TEI 自托管，本地 4050 | Docker, GPU |
+| Reranker | bge-reranker-v2-m3 | TEI 自托管，本地 4050 | Docker, GPU |
+| 文档解析 | MinerU 2.5 + fast path 路由 | 云租 4090 一次性跑 | 云 GPU |
+| 向量库 | Milvus 2.4+ | standalone，dense+sparse 混合 | Docker |
+| 全文索引 | Elasticsearch 8.14 + ik 分词 | BM25 + 易变 ACL 过滤 | Docker |
+| 元数据/权限 | PostgreSQL 16 | manifest / ACL / 血缘 / 审计 | Docker |
+| 对象存储 | MinIO | 原始层 + 解析层 | Docker |
+| 任务队列 | Celery + Redis 7 | 解析/索引批处理 | Docker |
+| 图层（条件） | LightRAG + Neo4j | 仅高价值子集（M6 判据后启动） | Docker |
+| 评估 | RAGAS + DeepEval + Locust | CI 门禁式质量控制 | CI |
+
+**密钥安全**：智谱 API key 只存宿主环境变量（`export ZHIPU_API_KEY`），项目内零落盘。compose 用 `${ZHIPU_API_KEY:?}` 强制注入（未设置则启动报错）。
+
+---
+
+## §3 三条红线（贯穿全项目，不可妥协）
+
+1. **公开语料铁律**：开发期（W1–W9）只用公开语料，真实企业数据仅私有化切换（W10+）后才接入。
+2. **权限撤销即时生效**：安全侧唯一不可妥协的方向性要求，撤销 <5s 生效（新授权可晚几分钟）。
+3. **图层先判据后建图**：多跳关联类查询占比 >10% 才启动图层，否则整体跳过，防止"为了图而图"。
+
+---
+
+## §4 里程碑进度总表（M0–M9）
+
+| 里程碑 | 周 | 验收标准 | 状态 | 完成情况 |
+|---|---|---|---|---|
+| **M0 基座就绪** | W2 | 全栈健康，云 API 与本地 embedding 打通，CI 可用 | ✅ **已完成** | 8 服务全 healthy；GLM-5.2 链路通；TEI 返回 1024 维；ruff+pytest 通过 |
+| M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ⬜ 未开始 | 下一阶段 |
+| M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | ⬜ 未开始 | MinerU 云上跑 |
+| M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | ⬜ 未开始 | |
+| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | ⬜ 未开始 | |
+| M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
+| M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
+| M7 影子达标 | W13 | 私有栈 ≥ 云基线 90% | ⬜ 未开始 | 课题可简化 |
+| M8 切换完成 | W14 | 金丝雀 100%，云 API 零流量 | ⬜ 未开始 | 课题可简化 |
+| M9 全量上线 | W16 | 监控/反馈闭环在线，四项交付物齐套 | ⬜ 未开始 | |
+
+---
+
+## §5 M0 基座详细成果（已完成）
+
+### 5.1 四条 DoD 验证结果
+
+| # | DoD 条目 | 结果 | 证据 |
+|---|---|---|---|
+| 1 | compose 栈全部健康检查通过 | ✅ | 8/8 服务 healthy（postgres/redis/minio/es/milvus/litellm/tei-embed/tei-rerank） |
+| 2 | `curl litellm/v1/chat/completions` 走通云 API | ✅ | LiteLLM → 智谱 GLM-5.2 返回 chat completion |
+| 3 | TEI embedding 返回 1024 维向量 | ✅ | BGE-M3 `/embed` 返回 dim=1024 |
+| 4 | CI 跑通 lint+单测 | ✅ | ruff check 全过 + ruff format 8 文件已格式化 + pytest 2 passed |
+
+### 5.2 已验证注意事项（实战踩坑，已固化到配置）
+
+| # | 问题 | 现象 | 修复 |
+|---|---|---|---|
+| 1 | Milvus standalone 嵌入式 etcd panic | 容器反复重启（exit 134），`InitEtcdServer` 空指针 | 新建 `deploy/embedEtcd.yaml` 挂载进容器 + 配 minio bucket/rootPath |
+| 2 | LiteLLM 容器无 curl | healthcheck 失败，服务正常却 unhealthy | healthcheck 改用 `python -c "import urllib.request..."` |
+| 3 | BGE-M3 权重首次下载慢 | TEI 首启 5-15 min（safetensors 404 回退 pytorch_model.bin ~2.4GB） | 现象非错误，耐心等待 |
+| 4 | GLM-5.2 是推理模型 | 小 max_tokens 全花在 reasoning，正文为空 | 调用时 max_tokens 建议 ≥512 |
+| 5 | Docker Hub 国内拉取超时 | 直连 registry-1.docker.io 失败 | 配镜像加速器（daocloud + 1ms.run） |
+
+### 5.3 代码骨架现状
+
+**22 个文件，8 个模块**：
+
+| 模块 | 文件数 | 现状 | 业务代码 |
+|---|---|---|---|
+| deploy/ | 4 | ✅ 完整配置（compose + litellm + embedEtcd + README） | docker-compose.infra.yml / litellm_config.yaml |
+| retrieval/ | 3 | M0 起活跃，`/health` 可跑 | main.py（FastAPI app，`/` + `/health`） |
+| tests/ | 1 | M0 冒烟测试 | test_smoke.py（2 用例，TestClient） |
+| .ci/ | 2 | CI 配置 | ruff.toml + README |
+| ingest/ | 2 | M1 占位 | 无（__init__.py + README） |
+| parse/ | 2 | M2 占位 | 无 |
+| index/ | 2 | M3 占位 | 无 |
+| authz/ | 2 | M5 占位 | 无 |
+| eval/ | 2 | W6+ 占位 | 无 |
+| 根级 | 4 | pyproject.toml / .env.example / .gitignore / README.md | — |
+
+**唯一业务代码**：`retrieval/main.py`（FastAPI `/health` 端点）+ `tests/test_smoke.py`（2 个冒烟测试）。
+
+### 5.4 GitHub 仓库
+
+- 地址：https://github.com/hr599/RAG-kb-system
+- 可见性：public
+- 分支：master
+- 首次提交：`00f582d` Initial commit
+- 安全确认：无密钥泄露（全占位符），.zcode/ 已忽略
+
+---
+
+## §6 后续阶段待办（M1–M9）
+
+### M1 数据入库（W1–W3）
+- **内容**：7 类数据源连接器（巨潮 400 / SEC 150 / 国标 100 / arXiv 100 / Enron 100 / GitHub 50 / Office 100）；MinIO `raw/` 目录约定；PG `documents`/`chunks` 表 DDL；SHA256 去重；模拟 ACL 赋权（5 类用户）。
+- **DoD**：manifest 表 ≥1000 行，去重生效，五类模拟用户 ACL 就位，每个连接器有断点续传。
+- **关键**：优先选数字原生 PDF 使约 80% 走 fast path；Alembic 迁移脚本需新建。
+
+### M2 解析达产（W2–W5）
+- **内容**：双路解析路由（fast/native/VLM/mail/direct）；MinerU worker 云上跑（AutoDL 4090，约 ¥30/2-3h）；Chunking 六规则（parent-child）；失败处理（parse_failures 表）。
+- **DoD**：≥97% 文档 status ≥ parsed；抽检 200 篇正文可读率 ≥95%、表格还原 ≥85%、标题层级 ≥90%；全部失败件有错误分类。
+- **关键**：MinerU 单实例 6-8G 显存，本地 4050 放不下，必须云上跑；解析结果存云端 MinIO。
+
+### M3 索引完成（W3–W6）
+- **内容**：Milvus collection（dense+sparse，粗过滤字段）+ ES mapping（BM25+ik+acl_groups）；embedding 批处理（TEI batch=64）；增量对账 job。
+- **DoD**：全量 chunk 双索引写入完成，对账连续 3 天零差异，单条混合检索（不含 rerank）p95 <300ms。
+- **关键**：易变 acl_groups 不进 Milvus（只放稳定粗粒度字段）；量化触发点 >3000 万（1000 份规模约 3.5 万，不触发）。
+
+### M4 检索达标（W4–W8）
+- **内容**：混合检索 `retrieve()`（Milvus 库内 RRF + ES 跨引擎 RRF，k=60）；rerank（bge-reranker-v2-m3）；agentic grep 工具；查询理解（rewrite/HyDE 按需）；生成与引用溯源（编号引用 + 后校验 + 拒答）。
+- **DoD**：golden set 上 recall@10 ≥0.90、MRR ≥0.75；端到端 p95 <1.5s；grep 50 条准确率 ≥95%。
+- **关键**：三层 ACL 接入（Milvus 粗 / ES 细 / PG 兜底）。
+
+### M5 安全验收（W5–W9）
+- **内容**：三层 ACL 过滤 + 权限变更传播（撤销即时生效）；PII 检测脱敏（Presidio + 中文识别器）；Prompt injection 六项纵深防御；审计日志（audit_log 表，6 类 action）。
+- **DoD**：越权用例（5 用户 × 20 条）0 泄漏；撤销 <5s；注入拦截 ≥90%；审计覆盖 6 类 action。
+- **关键**：撤销即时生效是硬约束（acl_version 缓存失效 + PG 兜底）。
+
+### M6 图层决策（W8–W11，条件启动）
+- **内容**：查询分类分析（多跳占比 >10% 才启动）；高价值子集圈定（50-100 篇）；LightRAG 增量构建。
+- **DoD**：判据分析报告 + 上/不上结论；若上：多跳测试集 50 条 answer relevancy 提升 ≥5pt。
+- **关键**：不满足判据则整体跳过，资源转投检索调优。
+
+### M7/M8 私有化切换（W10–W14）
+- **内容**：vLLM 部署（Qwen3-32B-FP8）；影子评估（≥云基线 90%）；金丝雀放量（10%→50%→100%）。
+- **DoD**：M7 影子评估达标报告；M8 金丝雀 100%，云 API 零流量。
+- **关键**：课题交付可简化——embedding 已私有化，双栈差异仅剩 chat LLM；GLM-5.2 质量已够用，私有化主要为合规。
+
+### M9 全量上线（W14–W16）
+- **内容**：监控告警（Prometheus+Grafana）；质量漂移检测；反馈闭环（👍/👎 + 差评快照）。
+- **DoD**：监控在线并完成一次演练；反馈闭环走通首个月度循环；**四项交付物**齐套。
+- **关键**：交付物终版归档（系统本体 + 设计文档 + 测试报告 + 操作手册）。
+
+---
+
+## §7 已知问题与文档瑕疵
+
+| # | 问题 | 影响 | 处理建议 |
+|---|---|---|---|
+| 1 | v2 §10 DoD 写"三份交付物"，但 §13 里程碑表和 §11 写"四项" | 数字不一致 | **以四项为准**（系统本体+设计文档+测试报告+操作手册） |
+| 2 | kb-system 各模块 README（ingest/parse/index/authz/eval）仍引用 10 万档数字 | 与 v2.1 规模调整不一致 | M1 启动时同步更新这些 README |
+| 3 | .ci/README.md 有句"尚无 tests 目录"已过时 | 误导 | test_smoke.py 已存在，pytest 能收集 2 用例 |
+| 4 | 容量轨 5000 万向量压测在 1000 份规模下不执行 | 无影响（扩容预案） | 保留作扩容参考，标注"课题不强制" |
+| 5 | 3000 万量化触发点在 1000 份规模下不触发 | 无影响 | 保留为扩容预案 |
+| 6 | RAGFlow 列入技术栈但 v2 全文无实际调用点 | 架构组成 vs 运行依赖 | 设计文档里定位为"参考架构"；18.3G 镜像可清理 |
+
+---
+
+## §8 文档清单
+
+| 文档 | 版本 | 位置 | 说明 |
+|---|---|---|---|
+| v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
+| 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
+| 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
+| 系统代码 | M0 骨架 | `kb-system/` | 8 模块，22 文件，M0 基座已验证 |
+
+---
+
+*本文档随项目进展持续更新。下次更新节点：M1 数据入库启动时。*

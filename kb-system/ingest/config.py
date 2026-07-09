@@ -72,6 +72,18 @@ class Settings(BaseSettings):
     # 默认请求限速（秒/请求），巨潮等需 ≤2 req/s → min_interval 0.5s
     ingest_min_request_interval: float = 0.5
 
+    # ── 解析（M2）───────────────────────────────────────────────────
+    # 单文档解析超时秒数（v2 §3.4：>10min 判超时）
+    parse_doc_timeout_sec: int = 600
+    # 批处理失败率阈值（v2 §3.4：失败率 >3% 暂停）
+    parse_max_failure_rate: float = 0.03
+    # PDF 文本层判定阈值（v2 §3.1：可提取字符占比 >70% → fast path）
+    parse_pdf_text_ratio: float = 0.7
+    # 云 GPU SSH Host（~/.ssh/config 别名；本机 → AutoDL 云机，SSH 批处理驱动）
+    parse_ssh_host: str = "autodl-gpu"
+    # 云机解析工作目录（推送原始文档 / MinerU 产出的临时根）
+    parse_remote_workdir: str = "/root/parse-work"
+
     def sqlite_memory_url(self) -> str:
         """单测用：返回 sqlite 内存库连接串（PG 专有类型会方言回退）。"""
         return "sqlite:///:memory:"

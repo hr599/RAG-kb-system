@@ -307,8 +307,8 @@ Celery `index` 队列消费 chunked 文档：TEI 批量请求（batch=64）拿 d
 
 ### 4.4 增量更新与对账
 
-- **文档更新**：新 version 的 chunks 全量写入 → 原子切换（PG 事务更新 version）→ 异步删除旧 chunk_id（Milvus delete + ES delete_by_query）。
-- **夜间对账 job**：`count(PG chunks where indexed) == Milvus count == ES count`，按 doc_id 抽样比对，不一致自动重索引并告警。
+- **文档更新**：同一 `logical_key` 出新版本（sha256 变）→ 新 version 的 chunks 全量写入 → 单事务内原子切换指针（旧行 `is_current=false`、新行 `is_current=true`）→ 异步删除旧版本 chunk_id（Milvus delete + ES delete_by_query）。旧版本行保留，支持历史回溯与审计。
+- **夜间对账 job**：`count(PG chunks where 当前版 indexed) == Milvus count == ES count`（is_current AND indexed），按 doc_id 抽样比对，不一致自动重索引并告警。
 - **量化触发点**：向量数 >3000 万或单节点内存 >70% 时，dense 索引切 HNSW+SQ8（int8，内存降 75%）；切换前在 golden set 上验证 recall@10 下降 <1pt 才放行。二值量化仅作储备，须专项实测。（1000 份规模约 3.5 万向量，本课题不触发量化，保留为扩容预案。）
 
 **DoD（M3，W6 末）**：全量 chunk 双索引写入完成，对账 job 连续 3 天零差异；单条混合检索（不含 rerank）p95 <300ms。

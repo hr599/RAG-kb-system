@@ -14,8 +14,9 @@ from ingest.models import CleaningDiscard, Document
 
 
 def _make_doc(session, source: str = "cninfo") -> Document:  # type: ignore[no-untyped-def]
+    sha = f"abc{uuid4().hex[:60]}"
     doc = Document(
-        sha256=f"abc{uuid4().hex[:60]}", source=source, status="parsed", cleaning_flags=0
+        sha256=sha, logical_key=sha, source=source, status="parsed", cleaning_flags=0
     )
     session.add(doc)
     session.flush()

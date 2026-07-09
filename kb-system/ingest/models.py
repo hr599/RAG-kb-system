@@ -51,8 +51,12 @@ class Base(DeclarativeBase):
 class Document(Base):
     """文档 manifest（§3.3.1）——单一真值源。
 
-    sha256 UNIQUE 实现天然去重；acl_version 是三层 ACL 第 3 层兜底校验
-    缓存 key 的一部分，bump 即失效（§6.1）；status 驱动异步管线流转。
+    sha256 UNIQUE 实现天然去重（内容指纹，职责单一：只管去重）；
+    logical_key + version + is_current 是版本治理三元组（migration 0003）：
+    身份（logical_key）、行内版本号（version）、当前生效指针（is_current），
+    每版本一行 + 指针切换，不再单行 UPDATE version；
+    acl_version 是三层 ACL 第 3 层兜底校验缓存 key 的一部分，bump 即失效（§6.1）；
+    status 驱动异步管线流转。
     """
 
     __tablename__ = "documents"
@@ -79,7 +83,18 @@ class Document(Base):
     status: Mapped[str] = mapped_column(
         Text, nullable=False, default="ingested", server_default="ingested"
     )
+    # 行内版本号：每版本一行。原子切换靠 is_current 指针（旧行翻 false、新行 true），
+    # 不再单行 UPDATE version（sha256 UNIQUE 下内容变必落新行，单行 bump 不可行）。
+    # UNIQUE(logical_key, version) 由 migration 0003 建立（防同逻辑文档版本号冲突）。
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    # 逻辑文档键：业务身份键，同一业务文档所有版本共享。开发期兜底取 sha256
+    # （退化为现状：每行独占一逻辑文档，version=1 永不 bump）；私有化由连接器
+    # 提供真实业务键（文件路径 / SEC accession / arxiv ID）时版本治理激活。
+    logical_key: Mapped[str] = mapped_column(Text, nullable=False, index=True)
+    # 当前生效版本指针：原子切换对象。旧版本 is_current=false 保留为历史（血缘/审计）。
+    is_current: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
     parent_uri: Mapped[str | None] = mapped_column(Text)
     # 清洗标志位（位标记）：1=去页眉页脚 2=去乱码 4=过滤空块 8=近似去重保留（clean 模块）
     cleaning_flags: Mapped[int] = mapped_column(

@@ -268,21 +268,29 @@ parsed/{doc_id}/assets/                          # 提取的图片/表格截图
 ```sql
 CREATE TABLE documents (
   doc_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  sha256 CHAR(64) UNIQUE NOT NULL,              -- 入库前算好，天然去重
+  sha256 CHAR(64) UNIQUE NOT NULL,              -- 内容指纹，天然去重（职责单一：只管内容去重）
+  logical_key TEXT NOT NULL,                    -- 逻辑文档键：同业务文档所有版本共享（身份键）
+  version INT NOT NULL DEFAULT 1,               -- 行内版本号：每版本一行（不再单行 UPDATE）
+  is_current BOOLEAN NOT NULL DEFAULT true,     -- 当前生效版本指针（原子切换的切换对象）
   source TEXT NOT NULL, uri TEXT, mime TEXT, size_bytes BIGINT,
   tenant_id TEXT NOT NULL DEFAULT 'default',
   classification SMALLINT NOT NULL DEFAULT 0,   -- 0普通/1重要/2核心（分类分级前置）
   acl_groups TEXT[] NOT NULL DEFAULT '{}',
   acl_version BIGINT NOT NULL DEFAULT 1,        -- 权限变更 bump，缓存失效依据
   status TEXT NOT NULL DEFAULT 'ingested',      -- ingested→parsed→chunked→indexed | failed
-  version INT NOT NULL DEFAULT 1,               -- 文档版本，增量更新原子切换依据
   parent_uri TEXT,                               -- 血缘：邮件附件指向邮件、压缩包成员指向包
-  created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now()
+  created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now(),
+  UNIQUE(logical_key, version)                  -- 同逻辑文档版本号不冲突
 );
+-- CREATE UNIQUE INDEX ON documents(logical_key) WHERE is_current;  -- 同逻辑文档当前版唯一
 ```
 
 **设计要点**：
-- `sha256 UNIQUE` 实现天然去重，重复投递不产生新行（v2 §2 DoD）。
+- `sha256 UNIQUE` 仅内容去重，重复内容投递不产生新行（v2 §2 DoD）——职责单一，不再兼当行身份键。
+- `logical_key` 是业务身份键，同一业务文档所有版本共享。开发期兜底取 sha256（退化为现状：每行独占一逻辑文档，version=1 永不 bump）；私有化由连接器提供真实业务键（文件路径 / SEC accession / arxiv ID）时版本治理激活。
+- `version` 是行内版本号，每版本一行；`UNIQUE(logical_key, version)` 防同逻辑文档版本号冲突。
+- `is_current` 是当前生效版本指针，原子切换对象；旧版本 `is_current=false` 保留为历史（血缘/审计）。部分唯一索引保证同一逻辑文档同时只有一个当前版。
+- 三者解耦了"内容去重"（sha256）与"版本治理"（logical_key + version + is_current），不再互斥——这是对 progress.md §7 row 8 冲突的解决（migration 0003）。
 - `acl_version` 是三层 ACL 第 3 层兜底校验缓存 key 的一部分，bump 即失效（§6.1）。
 - `status` 状态机驱动异步管线流转：ingested→parsed→chunked→indexed，失败转 failed。
 - `classification` 与 `tenant_id`、`acl_groups` 分离——粗过滤字段进 Milvus，细粒度 acl_groups 进 ES。
@@ -561,7 +569,7 @@ grep 结果与向量结果同样过 rerank 汇入答案。**定位**：低频高
 
 ## 5.5 增量更新、对账与量化触发点（v2 §4.4）
 
-- **文档更新**：新 version 的 chunks 全量写入 → 原子切换（PG 事务更新 version）→ 异步删除旧 chunk_id（Milvus delete + ES delete_by_query）。
+- **文档更新**：同一 `logical_key` 出新版本（sha256 变）→ 新 version 的 chunks 全量写入 → 单事务内原子切换指针（旧行 `is_current=false`、新行 `is_current=true`）→ 异步删除旧版本 chunk_id（Milvus delete + ES delete_by_query）。旧版本行保留，支持历史回溯与审计。
 - **夜间对账 job**：见 §3.6。
 - **量化触发点**：
   - 触发条件：向量数 >3000 万 **或** 单节点内存 >70%

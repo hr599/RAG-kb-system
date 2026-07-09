@@ -16,7 +16,8 @@ from ingest.models import Chunk, Document
 
 def _make_doc_with_chunks(session, texts: list[str]) -> Document:  # type: ignore[no-untyped-def]
     """建一个文档 + 若干 text 类型的 chunk。"""
-    doc = Document(sha256=f"dedup{uuid4().hex[:59]}", source="test", status="chunked")
+    sha = f"dedup{uuid4().hex[:59]}"
+    doc = Document(sha256=sha, logical_key=sha, source="test", status="chunked")
     session.add(doc)
     session.flush()
     for i, text in enumerate(texts):
@@ -137,7 +138,8 @@ def test_dedup_sets_dedup_key(db_session) -> None:  # type: ignore[no-untyped-de
 
 def test_dedup_skips_non_text_chunks(db_session) -> None:  # type: ignore[no-untyped-def]
     """非 text 类型 chunk（table/figure/code）不参与文本去重。"""
-    doc = Document(sha256=f"nt{uuid4().hex[:61]}", source="test", status="chunked")
+    sha = f"nt{uuid4().hex[:61]}"
+    doc = Document(sha256=sha, logical_key=sha, source="test", status="chunked")
     session = db_session
     session.add(doc)
     session.flush()

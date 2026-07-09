@@ -51,6 +51,8 @@ def test_ingest_one_new_document(db_session, mem_storage) -> None:  # type: igno
     assert doc.size_bytes == len(content)
     assert doc.classification == 0
     assert doc.version == 1
+    assert doc.logical_key == result.sha256  # 未传 logical_key → 兜底取 sha256（退化现状）
+    assert doc.is_current is True  # 新文档即当前版
     assert doc.acl_version == 1
 
 

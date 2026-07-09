@@ -55,6 +55,7 @@ def ingest_one(
     classification: int = 0,
     acl_groups: list[str] | None = None,
     parent_uri: str | None = None,
+    logical_key: str | None = None,
 ) -> IngestResult:
     """入库单个文档。
 
@@ -70,6 +71,9 @@ def ingest_one(
         classification: 密级 0/1/2。
         acl_groups: 初始 ACL 组（可空，ACL 赋权脚本后续补）。
         parent_uri: 血缘父 URI（邮件附件指向邮件等）。
+        logical_key: 逻辑文档键（版本治理身份键）。未提供则兜底取 sha256，
+            退化为现状（每行独占一逻辑文档，version=1 永不 bump）；私有化由连接器
+            提供真实业务键时版本治理激活（reingest 代码另写，此处仅入库新文档）。
 
     Returns:
         IngestResult：deduped=True 表示重复投递，未产生新行/新对象。
@@ -89,6 +93,8 @@ def ingest_one(
     storage.put_raw(key, content)
 
     # 3. PG 事务插 manifest
+    # logical_key 兜底取 sha：未提供业务键时退化为现状（每行独占一逻辑文档）。
+    # version/is_current 走列默认值（1 / true）——新文档即当前版。
     doc = Document(
         sha256=sha,
         source=source,
@@ -100,6 +106,7 @@ def ingest_one(
         acl_groups=acl_groups or [],
         status="ingested",
         parent_uri=parent_uri,
+        logical_key=logical_key or sha,
     )
     session.add(doc)
     session.flush()  # 拿到 server_default 生成的 doc_id

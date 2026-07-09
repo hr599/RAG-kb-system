@@ -81,6 +81,10 @@ class Document(Base):
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     parent_uri: Mapped[str | None] = mapped_column(Text)
+    # 清洗标志位（位标记）：1=去页眉页脚 2=去乱码 4=过滤空块 8=近似去重保留（clean 模块）
+    cleaning_flags: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -116,6 +120,11 @@ class Chunk(Base):
     )
     md_uri: Mapped[str] = mapped_column(Text, nullable=False)
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # chunk 级近似去重（clean.dedup，MinHash 签名）
+    dedup_key: Mapped[str | None] = mapped_column(String(32))
+    is_duplicate: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     document: Mapped[Document] = relationship(back_populates="chunks")
 
@@ -191,10 +200,30 @@ class ParseFailure(Base):
     )
 
 
+class CleaningDiscard(Base):
+    """清洗丢弃件记录（clean 模块，M2 清洗环节）。
+
+    与 parse_failures 解耦：清洗丢弃不污染"失败率 >3% 暂停批处理"逻辑。
+    discard_reason 枚举：empty / too_short / garbled / duplicate_near / duplicate_exact。
+    """
+
+    __tablename__ = "cleaning_discards"
+
+    doc_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("documents.doc_id", ondelete="CASCADE"), primary_key=True
+    )
+    discard_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    detail: Mapped[str | None] = mapped_column(Text)
+    detected_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 __all__ = [
     "AuditLog",
     "Base",
     "Chunk",
+    "CleaningDiscard",
     "DocAcl",
     "Document",
     "ParseFailure",

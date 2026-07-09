@@ -4,7 +4,7 @@
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
 | 更新日期 | 2026-07-09 |
-| 当前阶段 | **M0 基座已完成**，**M1 数据入库拉取完成**（manifest 1180+ 份，DoD 全达成） |
+| 当前阶段 | **M0 基座 + M1 数据入库完成**，**清洗环节已补**（clean 模块，待 M2 解析产出 content.md 后实跑） |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -114,23 +114,24 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 ### 5.3 代码骨架现状
 
-**M1 后：48 文件，8 模块，ingest 模块业务代码落地**：
+**M1 + 清洗后：53 文件，9 模块（新增 clean）**：
 
 | 模块 | 文件数 | 现状 | 业务代码 |
 |---|---|---|---|
 | deploy/ | 4 | ✅ 完整配置（compose + litellm + embedEtcd + README） | docker-compose.infra.yml / litellm_config.yaml |
 | retrieval/ | 3 | M0 起活跃，`/health` 可跑 | main.py（FastAPI app，`/` + `/health`） |
 | ingest/ | 13 | ✅ **M1 业务代码完成** | config/models/db/storage/core/acl_seed + connectors/（7 连接器+base+cli_util+http_util） |
-| alembic/ | 3 | ✅ M1 迁移 | env.py + 0001_init_schema.py（6 张表） |
-| tests/ | 5 | ✅ 25 用例全过 | smoke(2) + ingest_core(6) + acl_seed(10) + connector_resume(7) + conftest |
+| clean/ | 5 | ✅ **清洗环节完成** | rules（6 规则）/ pipeline（编排）/ dedup（MinHash）+ README |
+| alembic/ | 4 | ✅ 迁移 | env.py + 0001_init_schema（6 表）+ 0002_cleaning（清洗字段/表） |
+| tests/ | 8 | ✅ 57 用例全过 | smoke(2)+ingest_core(6)+acl_seed(10)+connector_resume(7)+clean_rules(18)+clean_pipeline(8)+dedup(6) |
 | .ci/ | 2 | CI 配置 | ruff.toml + README |
-| parse/ | 2 | M2 占位 | 无 |
+| parse/ | 2 | M2 占位 | 无（清洗环节在 clean/，解析路由待 M2） |
 | index/ | 2 | M3 占位 | 无 |
 | authz/ | 2 | M5 占位 | 无 |
 | eval/ | 2 | W6+ 占位 | 无 |
 | 根级 | 5 | pyproject.toml / .env.example / .gitignore / README.md / alembic.ini | — |
 
-**M1 业务代码**：`ingest/core.py`（ingest_one 去重入库）+ `ingest/acl_seed.py`（模拟 ACL）+ `ingest/connectors/*.py`（7 连接器 + 断点续传框架）+ `alembic/versions/0001_init_schema.py`（6 张表迁移）。
+**业务代码**：ingest（入库去重+ACL+连接器）+ clean（清洗规则+管线+去重）+ alembic（2 迁移）。
 
 ### 5.4 GitHub 仓库
 
@@ -224,11 +225,13 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | # | 问题 | 影响 | 处理建议 |
 |---|---|---|---|
 | 1 | v2 §10 DoD 写"三份交付物"，但 §13 里程碑表和 §11 写"四项" | 数字不一致 | **以四项为准**（系统本体+设计文档+测试报告+操作手册） |
-| 2 | kb-system 各模块 README（ingest/parse/index/authz/eval）仍引用 10 万档数字 | 与 v2.1 规模调整不一致 | ✅ **M1 已修**：ingest/README.md 已对齐 1000 份；parse/index/authz/eval 经核查无 10 万档残留 |
+| 2 | kb-system 各模块 README（ingest/parse/index/authz/eval）仍引用 10 万档数字 | 与 v2.1 规模调整不一致 | ✅ **已修**：ingest/README（M1）+ parse/README（清洗阶段）已对齐 1000 份；index/authz/eval 经核查无残留 |
 | 3 | .ci/README.md 有句"尚无 tests 目录"已过时 | 误导 | ✅ **M1 已修**：改为反映 test_smoke.py 已存在、M1 起新增单测 |
 | 4 | 容量轨 5000 万向量压测在 1000 份规模下不执行 | 无影响（扩容预案） | 保留作扩容参考，标注"课题不强制" |
 | 5 | 3000 万量化触发点在 1000 份规模下不触发 | 无影响 | 保留为扩容预案 |
 | 6 | RAGFlow 列入技术栈但 v2 全文无实际调用点 | 架构组成 vs 运行依赖 | 设计文档里定位为"参考架构"；18.3G 镜像可清理 |
+| 7 | 原计划无独立数据清洗环节（仅 SHA256 去重 + M5 PII/安全清洗） | 页眉页脚/乱码/近似去重等空白 | ✅ **清洗阶段已补**：新增 `clean/` 模块（6 条文档级规则 + chunk MinHash 去重），插入 M2 B 点；32 单测 |
+| 8 | `sha256 UNIQUE` 约束与版本治理设计冲突 | 内容变=新文档，version 字段无法 bump | M3 实现增量更新前需解决（引入逻辑文档键 + version 复合设计） |
 
 ---
 
@@ -239,7 +242,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M1 数据入库 | `kb-system/` | 8 模块，48 文件，M0 基座 + M1 数据层/入库/ACL/7 连接器 |
+| 系统代码 | M1 + 清洗 | `kb-system/` | 9 模块，53 文件，M0 基座 + M1 数据入库 + clean 清洗环节（57 单测） |
 
 ---
 

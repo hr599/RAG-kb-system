@@ -21,7 +21,8 @@
 | 邮件 eml/msg | **mail path** | mailparser（附件递归回路由表） |
 | 代码/纯文本/markdown | **direct** | 原文透传 |
 
-约 50–60% 走 fast/native/direct（CPU），40–50% 进 GPU 队列——这是单机 4090 扛住 10 万文档的前提。
+约 50–60% 走 fast/native/direct（CPU），40–50% 进 GPU 队列——1000 份规模下优先选数字原生 PDF，
+约 80% 走 fast path，仅约 200 份进 GPU（v2.1 规模调整）。
 
 ### MinerU worker（v2 §3.2）
 
@@ -39,6 +40,16 @@ MarkdownHeader 切 section（parent，≤3000 token）→ RecursiveCharacterText
 ### 失败处理（v2 §3.4）
 
 超时（单文档 >10 min）→ `status=failed` + `parse_failures` 表 + 复核队列；失败率 >3% 暂停。
+
+### 清洗环节（B 点：解析后、chunking 前）
+
+解析产出 `content.md` 后、chunking 前，插入数据清洗（见 `clean/` 模块）：
+
+- **文档级清洗**（`clean.pipeline.clean_document`）：去重复页眉页脚、去乱码/控制字符、规整标题层级、过滤空/过短文档、去重复段落、繁简归一
+- **chunk 级近似去重**（`clean.dedup.dedup_chunks`，chunking 后）：MinHash + LSH，跨文档重复段落去重
+- 丢弃件入 `cleaning_discards` 表（与 parse_failures 解耦）；清洗标志位记 `documents.cleaning_flags`
+
+详见 `clean/README.md`。
 
 ## M2 DoD（v2 §3）
 

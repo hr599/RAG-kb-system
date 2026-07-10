@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
-| 更新日期 | 2026-07-09 |
-| 当前阶段 | **M0 基座 + M1 数据入库完成**，**清洗环节已补**（clean 模块，待 M2 解析产出 content.md 后实跑） |
+| 更新日期 | 2026-07-10 |
+| 当前阶段 | **M2 解析达产完成**（1239/1239 全解析、DoD 5/5 达标）。清洗环节 clean 模块就绪，待实跑（优化待办见 §7.1、架构增强见 §7.2） |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -80,7 +80,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 |---|---|---|---|---|
 | **M0 基座就绪** | W2 | 全栈健康，云 API 与本地 embedding 打通，CI 可用 | ✅ **已完成** | 8 服务全 healthy；GLM-5.2 链路通；TEI 返回 1024 维；ruff+pytest 通过 |
 | M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
-| M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | ⬜ 未开始 | MinerU 云上跑 |
+| M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | ✅ **DoD 达成** | 1239/1239 全解析、0 失败；抽检 200 篇：可读率 100%、标题层级 97%、cninfo 表格还原 100%。四路解析器落地（fast/vlm/direct/native），见 §5.7 |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | ⬜ 未开始 | |
 | M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | ⬜ 未开始 | |
 | M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
@@ -175,6 +175,32 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 ---
 
+## §5.7 M2 解析达产详细成果（2026-07-10 完成）
+
+**四路解析器全部落地**（parse/parsers/）：
+
+| 路径 | 来源 | 引擎/位置 | 产出 |
+|---|---|---|---|
+| fast | cninfo 768 | PyMuPDF 本机 CPU | 文本层 + 启发式标题 + **find_tables 表格还原** + 页码 furniture 剔除 |
+| vlm | arxiv 204 + cninfo 7 | MinerU，SSH 驱动 AutoDL 云 GPU | 公式 LaTeX + HTML 表 + 图片 assets |
+| direct | github 200 | 本机透传 | txt/md/code 原文 |
+| native | office_synth 60 | python-docx/openpyxl 本机 | 段落 + 表格 + 中文序号标题 |
+
+**DoD 5/5 达成**（抽检 200 篇，脚本 `parse/_dod_qc.py`）：解析成功率 100%(1239/1239)、失败件分类 0、可读率 100%、标题层级 97%、cninfo 表格还原 100%。
+
+**本轮修复的三个真实质量问题**（均对着实测数据发现并回归）：
+1. **fast path 页码误升标题**：字号启发式把「N / 264」升成 `###`，~40% 年报中招（每份 100–291 个）→ 源头丢弃页码 furniture + clean 兜底规则；实测 291/225/128→0。
+2. **fast path 表格全丢**：FastParser 从不提表，财报表被拍平成孤儿数字（单份 3507 行）→ 集成 `find_tables()`；孤儿数字 3507→3~52，cninfo 表格还原 0→100%。
+3. **中文序号标题识别缺失**：office_synth「一、二、」不被识别 → 共享 helper `_headings.py`（带长度护栏防长条款误判），office_synth 含标题 27/50→47/50，标题层级 86.5%→97%。
+
+**A 方案（arxiv 云上解析，抗 kill）**：重活跑在云机 nohup、与本地会话解耦；本地幂等增量拉回。全程 204 份零失败。执行脚本见 §7.1 末。
+
+**arxiv 公式保真抽检**：`$$` 块含规范 LaTeX（`\frac`/`\operatorname`/上下标/`\tag{n}` 编号）。遗留两项 MinerU 上游特性（数学 token 内插空格、ff/fi 连字丢字母），cosmetic 级，记为 C6/C7 备查。
+
+**测试**：新增 test_parse_headings(7) + test_parse_native(5) + fast 表格/页码用例，parse 相关全过；全套 171 passed（1 例 test_dedup 既有 flaky，见 §7 #10）。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成
@@ -232,6 +258,37 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | 6 | RAGFlow 列入技术栈但 v2 全文无实际调用点 | 架构组成 vs 运行依赖 | 设计文档里定位为"参考架构"；18.3G 镜像可清理 |
 | 7 | 原计划无独立数据清洗环节（仅 SHA256 去重 + M5 PII/安全清洗） | 页眉页脚/乱码/近似去重等空白 | ✅ **清洗阶段已补**：新增 `clean/` 模块（6 条文档级规则 + chunk MinHash 去重），插入 M2 B 点；32 单测 |
 | 8 | `sha256 UNIQUE` 约束与版本治理设计冲突 | 内容变=新文档，version 字段无法 bump | ✅ **schema 已对齐**（migration 0003：`logical_key`/`is_current` + 复合唯一 `UNIQUE(logical_key, version)` + 部分唯一索引；ORM + 设计文档 §3.3.1/§5.5 + v2 §4.4 同步改"多行版本+is_current 指针切换"模型；ingest_one 加 `logical_key` 兜底取 sha256，dedup 分支不动）。reingest 代码（logical_key 命中但 sha256 不同 → 新版本插入+指针切换）留私有化阶段（连接器提供真实业务键时）。M3 影响：对账 job count 过滤升级为 `is_current AND indexed`（老版本 chunk 不计入对账基数），此 row 不再是 M3 阻塞项 |
+| 9 | FastParser 字号启发式把页码（"N / 264"）误升成 `### 标题`，实测 ~40% cninfo 年报中招（每份 100–291 个），污染 chunking 依赖的 H1–H3 结构 | 命中 M2 标题层级 DoD ≥90% + M3 chunking 切分 | ✅ **已修（2026-07-10）**：`parse/parsers/fast.py` 源头丢弃页码 furniture（`_is_page_furniture`，兼容 `N/M`/`第N页`/`- 5 -`）+ clean 兜底规则 `remove_page_furniture`；3 份实测 291/225/128→0，残留裸页码 0；768 份 fast-path cninfo 已重解析（7 份 VLM 产出无此问题，保持）。回归测试 fast +9 / clean +3 |
+| 10 | `test_dedup.py::test_dedup_marks_near_duplicates` 全量套件里偶发失败、单跑必过（既有 flaky，本会话未碰 dedup） | 测试可信度（非功能缺陷） | 根因：测试用 `uuid4()` 随机 chunk_id，近重复簇"保留字典序最小者"，断言却盯特定 chunk → 谁被保留随 UUID 波动。改用固定 chunk_id 或断言"簇内恰一个非重复"即可。M3 dedup 实跑前修 |
+
+---
+
+## §7.1 M2 清洗环节优化待办（2026-07-10 复核；C1/C2/C4/C5 已实现，C3/C6/C7 待决策）
+
+**背景**：`clean/` 的规则在真实 content.md 产出**之前**写就。用实际语料（cninfo 年报 fast-path 为主、arxiv/github 混合）复核后发现下列待优化项。页码误升标题已修（见 §7 #9）。**C1/C2/C4/C5 已于 2026-07-10 实现并带测试（clean 34 用例全过）；C3/C6/C7 经专业分诊缓/弃，理由见下。**
+
+| # | 待办 | 影响 | 处置 |
+|---|---|---|---|
+| C1 | **幂等标记缺陷**：pipeline 用 `cleaning_flags != 0` 判"已清洗"，但 `normalize_headings`/去重复段/繁简的 `flag=0`，"清洗后无规则命中"的干净文档永远不被标记、每轮重扫 | 效率 + 状态可判定性 | ✅ **已实现**：加 `FLAG_CLEANED=16` 位，成功时无条件置位；幂等 guard 改为 `cleaning_flags & FLAG_CLEANED or 有 discard 记录` |
+| C2 | **NFKC + 繁简无差别套所有来源**：伤 github 代码全角字面量/grep 精确匹配（M4 DoD）、伤 arxiv 公式 math-italic/上下标 | 正确性（代码/公式保真） | ✅ **已实现**：`_rules_for_source` 按来源分档——github 仅去控制符（`remove_garbled_chars(apply_nfkc=False)`，1 条规则）；arxiv 不 NFKC/不繁简（5 条）；中文全量（6 条） |
+| C3 | **content.md 清洗后 blocks.json 不同步**：删行/删段后两者错位，引用溯源定位漂移 | 潜在正确性（M4 引用溯源） | ⏸ **缓（待决策）**：是架构决策非机械修。当前清洗只删版面家具/重复（本就非引用目标），漂移小。建议 M4 建引用溯源时定：引用锚 blocks.json（未清洗结构）而正文用 content.md（已清洗）；或清洗提到 block 级、两产物同源重生成 |
+| C4 | **`is_too_short` 100 字符一刀切**：github 合法短代码/短配置被整份丢弃 | 数据损失（代码检索） | ✅ **已实现**：`_min_chars_for_source` github→1（仅挡真空文件），其余→100 |
+| C5 | **缺批处理 CLI** | 卡执行 | ✅ **已实现**：`clean/cli.py`（`--doc-id/--batch/--source/--limit/--sqlite`），镜像 parse.cli，幂等靠 FLAG_CLEANED；sqlite 冒烟通过 |
+| C6 | **arxiv 数学 token 内插空格**：MinerU 产出 `c _ { t }` 而非 `c_{t}`，伤公式精确匹配 | 检索（公式精确匹配） | ⏸ **缓/弃**：折叠 `$...$` 内空格有破坏 LaTeX 风险（`\alpha \beta`→误并），收益边际。除非 golden set 证实伤检索，否则不做 |
+| C7 | **arxiv ff/fi 连字丢字母**：`efective`/`dificulty`（PDF 提取上游丢字符） | 可读率/检索召回 | ⏸ **弃/记**：字符已在上游丢失，修需词典纠错、易误伤真词、ROI 低。记为已知限制 |
+
+**执行脚本产物（M2 本轮新增，parse/ 下 `_` 前缀）**：`_arxiv_push.py`（推 PDF+清单到云机）/ `_cloud_runner.sh`（云机 nohup 跑 MinerU，断点续）/ `_arxiv_pull.py`（拉回+写 MinIO+标 parsed，幂等）/ `_arxiv_drive.sh`（本地增量拉回驱动）/ `_rescue_pull.py`（抢救已产出但 scp 失败件）/ `_table_probe.py`（表格还原打样）/ `_arxiv_qc.py`（解析质量抽检）。A 方案：重活在云机 nohup，和本地会话解耦，抗 kill。
+
+---
+
+## §7.2 架构增强待办（2026-07-10 全栈架构复盘新增，非 M2 范围，M4/M9 决策）
+
+**背景**：对照标准 RAG 能力清单复盘设计文档，18 项能力中 **15 项已设计完备**——版本管理（§3.3.1/§5.5 `logical_key`+`is_current` 多版本指针切换）、三层 ACL（§6.1）、元数据 manifest（§3.3.1）、混合检索（§5.2 库内+跨引擎双层 RRF）、关键词检索（ES BM25+ik §3.5 + agentic grep §5.3）、rerank（§5.2）、topk/阈值（§5.2/§5.4/§5.6）、两级去重（SHA256 + chunk MinHash）、生成边界（§5.6 无来源不陈述）、拒答（§5.6 + golden 拒答陷阱 30 条，门禁≥0.90）、引用后校验（字符重叠+NLI，faithfulness≥0.85）、评估分层（§8 golden 300 + 专项集 + CI 门禁 + 压测/容量轨）、反馈闭环（§10.2）、差评快照（§8.5）。仅下列 2 项为增强空间，**均经专业审视附前置条件/风险，避免过度设计**。
+
+| # | 待办 | 归属 | 专业结论（含风险与前置） |
+|---|---|---|---|
+| A1 | **送 LLM 前上下文裁剪**：现 rerank → `attach_parents` 回填 parent，无裁剪 | M4 生成 | **非架构缺口，属 measure-first 调参级增强**。本规模（1000 份 + 32k 上下文）token 不是瓶颈，真实收益是**降噪提 faithfulness/引用精度**而非省 token。**风险**：句级裁剪破坏表格/代码/指代（删定义句致保留句不可解读），对刚还原的财报表格尤危。**前置**：先在 golden set 上验证上下文噪声是否确实拉低 faithfulness；证实才做，且**按 block 粒度裁剪、表格/代码整块保留**，复用现有 reranker 打分零新依赖。不满足证据不做。 |
+| A2 | **用户追问作隐式负反馈**：现反馈仅显式 👍/👎（真实点击率通常 <5%），追问/改写这一失败信号被浪费 | M9 反馈闭环 | **成立且低成本**：同一 conversation 内短时重问语义高相似问题（embedding 相似度阈值）→ 标 `implicit_negative`，复用现有 feedback 快照管线。**风险**：须区分"改写重问同一问题（不满）"vs"顺势追问更深（满意的 drill-down）"，否则误报污染标注队列。**护栏**：隐式信号进**独立低置信队列**，人工评审后才可进 golden set，不自动提级；§5.4 多轮意图解析可复用做此区分。 |
 
 ---
 

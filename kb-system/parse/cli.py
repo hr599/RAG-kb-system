@@ -45,7 +45,9 @@ def _build_parser_map(settings) -> dict[ParseRoute, Parser]:  # type: ignore[no-
     FAST:本机 CPU(PyMuPDF 提取文本层),数字原生 PDF 秒级完成
     VLM:云 GPU(MinerU),扫描件/复杂版面走此路
     """
+    from parse.parsers.direct import DirectParser
     from parse.parsers.fast import FastParser
+    from parse.parsers.native import NativeParser
     from parse.parsers.vlm import VlmParser
 
     fast = FastParser()
@@ -54,7 +56,14 @@ def _build_parser_map(settings) -> dict[ParseRoute, Parser]:  # type: ignore[no-
         remote_workdir=settings.parse_remote_workdir,
         timeout_sec=settings.parse_doc_timeout_sec,
     )
-    return {ParseRoute.FAST: fast, ParseRoute.VLM: vlm}
+    direct = DirectParser()
+    native = NativeParser()
+    return {
+        ParseRoute.FAST: fast,
+        ParseRoute.VLM: vlm,
+        ParseRoute.DIRECT: direct,
+        ParseRoute.NATIVE: native,
+    }
 
 
 def _setup_db_and_storage(args):  # type: ignore[no-untyped-def]

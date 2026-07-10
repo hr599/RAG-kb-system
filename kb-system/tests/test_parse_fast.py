@@ -16,7 +16,7 @@ import fitz
 import pytest
 
 from parse.parsers import ParsedOutput, ParseError
-from parse.parsers.fast import FastParser
+from parse.parsers.fast import FastParser, _is_page_furniture
 from parse.router import ParseRoute
 
 
@@ -147,6 +147,122 @@ def test_fast_parser_multi_page() -> None:
     blocks = output.blocks.get("blocks", [])
     page_indices = set(b["page_idx"] for b in blocks)
     assert page_indices == {0, 1}
+
+
+# ── 页码版面家具丢弃(修复"### N / 264"假标题污染 chunking)──────────
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1 / 264",  # 最典型:被误判成 ### 标题的元凶
+        "12 / 264",
+        "3/4",  # 紧凑写法
+        "第 3 页",
+        "第3页/共264页",
+        "第 3 页 / 共 264 页",
+        "- 5 -",  # 居中页码
+        "— 12 —",  # em dash
+    ],
+)
+def test_is_page_furniture_positive(text: str) -> None:
+    """整行页码/版面家具应被识别。"""
+    assert _is_page_furniture(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2024 年年度报告",  # 运行页眉(交给 clean 规则1,不是 furniture)
+        "公司持有 3/4 的股份",  # 正文里含分数,非整行 → 不误伤
+        "第一节 重要提示",  # 中文章节标题
+        "3. 主营业务",  # 编号小节
+        "营业收入 118,479.29 万元",
+        "1024",  # 纯数字(保守:不当 furniture,避免误伤年份/金额)
+    ],
+)
+def test_is_page_furniture_negative(text: str) -> None:
+    """正文/标题不应被误判为页码家具。"""
+    assert not _is_page_furniture(text)
+
+
+def test_fast_parser_drops_page_number_headings() -> None:
+    """页码行不进正文、不升标题(回归:实测 cninfo 年报每页注入 ### N / 264)。"""
+    pdf = _make_pdf(
+        [
+            {"text": "1 / 264", "size": 16, "bold": True, "y": 60},  # 大字号页码,原会升 ###
+            {"text": "Real Heading", "size": 20, "y": 100},
+            {"text": "Body text paragraph here.", "size": 12, "y": 140},
+            {"text": "2 / 264", "size": 16, "bold": True, "y": 180},
+        ]
+    )
+    parser = FastParser()
+    output = parser.parse(uuid4(), pdf, "pdf")
+
+    # 页码既不出现在正文,也不出现为标题
+    assert "1 / 264" not in output.content_md
+    assert "2 / 264" not in output.content_md
+    assert "# 1 / 264" not in output.content_md
+    # 真标题与正文保留
+    assert "Real Heading" in output.content_md
+    assert "Body text paragraph here." in output.content_md
+    # blocks 里也不含页码(content.md ↔ blocks.json 一致)
+    block_texts = [b["text"] for b in output.blocks.get("blocks", [])]
+    assert "1 / 264" not in block_texts
+
+
+# ── 表格还原（find_tables → markdown）──────────────────────────────
+
+
+def _make_pdf_with_table() -> bytes:
+    """构造带线框表格 + 正文的 PDF（模拟财务表结构）。
+
+    注意：PyMuPDF 内置字体不含中文字形，测试夹具用 ASCII 文本；
+    真实 cninfo PDF 内嵌中文字体，中文表格还原已由探针在真实数据上验证。
+    """
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 60), "Financial Summary", fontsize=18)  # 标题
+    # 画一个 3 行 3 列的线框表
+    x0, y0, cw, rh = 72, 100, 120, 30
+    headers = ["Item", "FY2024", "FY2023"]
+    data = [["Revenue", "13936", "33133"], ["Profit", "-271", "-56"]]
+    rows = [headers, *data]
+    for r, row in enumerate(rows):
+        for c, val in enumerate(row):
+            rect = fitz.Rect(x0 + c * cw, y0 + r * rh, x0 + (c + 1) * cw, y0 + (r + 1) * rh)
+            page.draw_rect(rect)  # 线框
+            page.insert_text((rect.x0 + 4, rect.y0 + 20), val, fontsize=11)
+    page.insert_text((72, 260), "Notes on the financial data above.", fontsize=11)
+    pdf = doc.tobytes()
+    doc.close()
+    return pdf
+
+
+def test_fast_parser_restores_ruled_table() -> None:
+    """有线框的表格还原为 markdown 表格，单元格对齐正确。"""
+    parser = FastParser()
+    output = parser.parse(uuid4(), _make_pdf_with_table(), "pdf")
+
+    # content.md 含 markdown 表格（管道符 + 分隔行）
+    assert "| Item | FY2024 | FY2023 |" in output.content_md
+    assert "| --- |" in output.content_md
+    assert "Revenue" in output.content_md and "13936" in output.content_md
+    # blocks 里有 type=table 块
+    types = {b["type"] for b in output.blocks.get("blocks", [])}
+    assert "table" in types
+
+
+def test_fast_parser_no_orphan_cells_from_table() -> None:
+    """表内单元格不再作为散落文本行重复出现（避免"孤儿单元格 + 表格"）。"""
+    parser = FastParser()
+    output = parser.parse(uuid4(), _make_pdf_with_table(), "pdf")
+
+    # "Revenue" 应只出现在表格行里，不再有独立成行的裸单元格
+    lines = [ln.strip() for ln in output.content_md.splitlines()]
+    assert "Revenue" not in lines  # 只在 "| Revenue | ... |" 中，不单独成行
+    # 表格外正文保留
+    assert "Notes on the financial data above." in output.content_md
 
 
 # ── 错误处理 ──────────────────────────────────────────────────────

@@ -11,6 +11,7 @@ from clean.rules import (
     remove_duplicate_paragraphs,
     remove_garbled_chars,
     remove_header_footer,
+    remove_page_furniture,
     traditional_to_simplified,
 )
 
@@ -47,6 +48,36 @@ def test_remove_header_footer_preserves_headings() -> None:
     md = "# 第一章\n正文\n# 第二章\n正文\n# 第三章\n正文"
     out, stats = remove_header_footer(md)
     assert out.count("# 第") == 3  # 标题全保留
+
+
+# ── 规则 1b：去页码版面家具（兜底）──────────────────────────────
+def test_remove_page_furniture_plain_and_heading() -> None:
+    """裸页码行与被误升成标题的页码行都删除，正文保留。"""
+    md = "# 真标题\n正文一\n### 1 / 264\n正文二\n2 / 264\n第 3 页\n正文三"
+    out, stats = remove_page_furniture(md)
+    assert stats.changed
+    assert stats.removed_lines == 3
+    assert "1 / 264" not in out
+    assert "2 / 264" not in out
+    assert "第 3 页" not in out
+    assert "# 真标题" in out
+    assert "正文一" in out and "正文三" in out
+
+
+def test_remove_page_furniture_dash_form() -> None:
+    """居中页码 "- 5 -" 删除。"""
+    md = "正文\n- 5 -\n更多正文"
+    out, stats = remove_page_furniture(md)
+    assert stats.changed
+    assert "- 5 -" not in out
+
+
+def test_remove_page_furniture_no_false_positive() -> None:
+    """正文里含分数/编号不被误删。"""
+    md = "公司持有 3/4 的股份\n3. 主营业务\n营业收入 118,479.29 万元"
+    out, stats = remove_page_furniture(md)
+    assert not stats.changed
+    assert out == md
 
 
 # ── 规则 2：去乱码/控制字符 ─────────────────────────────────────

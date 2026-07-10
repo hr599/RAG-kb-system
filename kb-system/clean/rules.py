@@ -18,6 +18,7 @@ FLAG_HEADER_FOOTER = 1  # 去页眉页脚
 FLAG_GARBLED = 2  # 去乱码
 FLAG_EMPTY_BLOCK = 4  # 过滤空块
 FLAG_DEDUP_KEEP = 8  # 近似去重保留（dedup 模块用）
+FLAG_CLEANED = 16  # 已清洗标记（无条件置位，与"命中了哪些规则"解耦，用于幂等判定）
 
 # 默认阈值（可配置，实际数据复核后调参）
 MIN_CONTENT_CHARS = 100  # 规则4：正文 < 此值则整文档丢弃
@@ -97,6 +98,39 @@ def remove_header_footer(md: str) -> tuple[str, RuleStats]:
 
 
 # ──────────────────────────────────────────────────────────────────
+# 规则 1b：去页码版面家具（兜底）
+# ──────────────────────────────────────────────────────────────────
+# 整行页码/页码标题。FastParser 已在源头（parse/parsers/fast.py）丢弃这类家具，
+# 本规则是兜底：VLM 产出的残留、其他页码格式、以及非本项目解析器的产物。
+# 兼容 markdown 标题前缀（#{0,3}）——历史产出里页码曾被误升成 ### 标题。
+_PAGE_FURNITURE_LINE_RE = re.compile(
+    r"^#{0,3}\s*(?:"
+    r"\d{1,4}\s*/\s*\d{1,4}"  # "1 / 264"
+    r"|第\s*\d{1,4}\s*页(?:\s*/?\s*共\s*\d{1,4}\s*页)?"  # "第 3 页" / "第3页/共264页"
+    r"|[-—]\s*\d{1,4}\s*[-—]"  # "- 5 -" 居中页码
+    r")\s*$"
+)
+
+
+def remove_page_furniture(md: str) -> tuple[str, RuleStats]:
+    """删除整行页码/页码标题（版面家具，无检索价值且污染标题结构）。
+
+    与规则1（跨页高频重复行）互补：页码每页不同、频率去重抓不住，需模式匹配。
+    只删「整行即页码」的行（$ 锚定），不误伤正文里含 "3/4" 的句子。
+    """
+    stats = RuleStats(rule_name="remove_page_furniture", flag=FLAG_HEADER_FOOTER)
+    lines = _split_lines(md)
+    cleaned: list[str] = []
+    for line in lines:
+        if _PAGE_FURNITURE_LINE_RE.match(line.strip()):
+            stats.removed_lines += 1
+            continue
+        cleaned.append(line)
+    stats.changed = stats.removed_lines > 0
+    return _join_lines(cleaned), stats
+
+
+# ──────────────────────────────────────────────────────────────────
 # 规则 2：去乱码 / 控制字符
 # ──────────────────────────────────────────────────────────────────
 # 允许的 Unicode 类别：字母/数字/标点/符号/空格。过滤控制符、格式符、零宽字符等。
@@ -111,11 +145,15 @@ _GARBLED_CHAR_RE = re.compile(
 )
 
 
-def remove_garbled_chars(md: str) -> tuple[str, RuleStats]:
+def remove_garbled_chars(md: str, apply_nfkc: bool = True) -> tuple[str, RuleStats]:
     """过滤非打印字符、控制符、零宽字符（OCR/PDF 提取常见噪声）。
 
     保留：tab(\t)、换行(\n)、回车(\r)、常用标点、中文、字母数字。
     典型场景：arxiv/cninfo PDF 提取出的零宽字符、损坏文本层的乱码占位。
+
+    Args:
+        apply_nfkc: 是否做 NFKC 规范化。中文文档开（全角→半角有益）；
+            代码（伤全角字面量/grep）与公式（改写 math-italic/上下标）关闭。
     """
     stats = RuleStats(rule_name="remove_garbled_chars", flag=FLAG_GARBLED)
     original_len = len(md)
@@ -123,8 +161,9 @@ def remove_garbled_chars(md: str) -> tuple[str, RuleStats]:
     # 1. 删除控制/零宽字符
     cleaned = _GARBLED_CHAR_RE.sub("", md)
 
-    # 2. Unicode 规范化（NFKC：兼容性分解+组合，处理全角/半角混用）
-    cleaned = unicodedata.normalize("NFKC", cleaned)
+    # 2. Unicode 规范化（NFKC：兼容性分解+组合，处理全角/半角混用）——按来源可关
+    if apply_nfkc:
+        cleaned = unicodedata.normalize("NFKC", cleaned)
 
     # 3. 清理连续空白（被删除字符留下的空隙）
     cleaned = re.sub(r"[ \t]{3,}", "  ", cleaned)  # 连续空格压缩为2个
@@ -249,6 +288,7 @@ def traditional_to_simplified(md: str) -> tuple[str, RuleStats]:
 
 __all__ = [
     "DUP_PARA_MIN_LEN",
+    "FLAG_CLEANED",
     "FLAG_DEDUP_KEEP",
     "FLAG_EMPTY_BLOCK",
     "FLAG_GARBLED",
@@ -261,5 +301,6 @@ __all__ = [
     "remove_duplicate_paragraphs",
     "remove_garbled_chars",
     "remove_header_footer",
+    "remove_page_furniture",
     "traditional_to_simplified",
 ]

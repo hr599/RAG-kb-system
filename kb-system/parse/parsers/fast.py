@@ -22,9 +22,56 @@ import statistics
 from uuid import UUID
 
 from parse.parsers import ParsedOutput, ParseError
+from parse.parsers._headings import chinese_heading_level
 from parse.router import ParseRoute
 
 logger = logging.getLogger(__name__)
+
+
+# 页码/版面家具识别：这些是布局元素不是正文，FastParser 直接丢弃。
+# 背景：年报每页有页码，PyMuPDF 常把大字号页码("1 / 264")误判成大字号
+# → 升成 ### 标题，污染 chunking 依赖的 H1–H3 结构（实测 ~40% cninfo 年报中招，
+# 每份 100–291 个假标题）。MinerU 版面分析会自动排除这类家具；fast path 无位置
+# 信息，靠模式匹配兜住最典型的几种。运行页眉（"XX公司2024年年度报告"重复 N 次）
+# 不在此处理——交给 clean 规则1 按跨页频率去重。
+_PAGE_FURNITURE_RE = re.compile(
+    r"^\s*(?:"
+    r"\d{1,4}\s*/\s*\d{1,4}"  # "1 / 264"（被误判成 ### 标题的元凶）
+    r"|第\s*\d{1,4}\s*页(?:\s*/?\s*共\s*\d{1,4}\s*页)?"  # "第 3 页" / "第3页/共264页"
+    r"|[-—]\s*\d{1,4}\s*[-—]"  # "- 3 -" 居中页码
+    r")\s*$"
+)
+
+
+def _is_page_furniture(text: str) -> bool:
+    """判定整行是否为页码/版面家具（应丢弃，不进正文也不升标题）。
+
+    只匹配「整行即页码」的情况（$ 锚定），不会误伤正文里含 "3/4" 的句子。
+    """
+    return bool(_PAGE_FURNITURE_RE.match(text))
+
+
+def _line_center_in_tables(line_bbox: list[float], table_bboxes: list[tuple]) -> bool:
+    """文本行中心点是否落在任一表格区域内（用于剔除表内散落文本，避免与表格重复）。"""
+    x0, y0, x1, y1 = line_bbox
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return any(tx0 <= cx <= tx1 and ty0 <= cy <= ty1 for tx0, ty0, tx1, ty1 in table_bboxes)
+
+
+def _table_to_markdown(tab) -> str:  # type: ignore[no-untyped-def]
+    """把 PyMuPDF Table 转 markdown 表格（None 单元格→空，单元格内换行→空格）。"""
+    rows = tab.extract()
+    if not rows or len(rows) < 2:
+        return ""
+    out: list[str] = []
+    ncol = max(len(r) for r in rows)
+    for i, row in enumerate(rows):
+        cells = [(str(c).replace("\n", " ").strip() if c is not None else "") for c in row]
+        cells += [""] * (ncol - len(cells))  # 补齐列数
+        out.append("| " + " | ".join(cells) + " |")
+        if i == 0:
+            out.append("| " + " | ".join(["---"] * ncol) + " |")
+    return "\n".join(out)
 
 
 class FastParser:
@@ -100,15 +147,32 @@ class FastParser:
         return ParsedOutput(content_md=content_md, blocks=blocks_json)
 
     def _collect_blocks(self, doc) -> list[dict]:  # type: ignore[no-untyped-def]
-        """逐页收集文本块(字号/位置/字体标记),返回扁平化的 block 列表。
+        """逐页收集文本块 + 表格,按垂直位置交错,返回扁平化 block 列表。
 
         每个 block:{text, font_size, is_bold, page_idx, bbox, chunk_type}
-        chunk_type 先全标 text,后续 _build_markdown 根据字号升标题。
+        chunk_type：text（正文，后续 _build_markdown 按字号升 title）/ table（表格）。
+        表格用 PyMuPDF find_tables() 检测（有线框/列结构的表），转 markdown；
+        落在表格区域内的散落文本行剔除，避免"孤儿单元格 + 表格"重复。
+        表格与文本按 bbox 顶端 y 排序交错，保持阅读顺序。
         """
         all_blocks: list[dict] = []
         for page_idx in range(doc.page_count):
             page = doc.load_page(page_idx)
             page_height = page.rect.height
+
+            # 1. 检测表格（≥2 行 ≥2 列才算），拿 bbox 用于剔除表内文本
+            tables = []
+            try:
+                for tab in page.find_tables().tables:
+                    if tab.row_count >= 2 and tab.col_count >= 2:
+                        tables.append(tab)
+            except Exception:  # noqa: BLE001 - find_tables 对个别页可能抛异常，降级为无表
+                tables = []
+            table_bboxes = [tuple(t.bbox) for t in tables]
+
+            # 2. 收集本页元素（文本行 + 表格），带 y_top 供排序
+            page_elems: list[tuple[float, dict]] = []
+
             data = page.get_text("dict")
             for block in data.get("blocks", []):
                 if block.get("type") != 0:  # 0=文本块,1=图片块
@@ -133,18 +197,49 @@ class FastParser:
                     line_text = line_text.strip()
                     if not line_text:
                         continue
+                    if _is_page_furniture(line_text):
+                        continue  # 丢弃页码版面家具（否则会被升成假标题）
+                    if _line_center_in_tables(line_bbox, table_bboxes):
+                        continue  # 表内文本交给表格还原，不重复输出
                     avg_size = line_size / size_count if size_count else 0.0
-                    all_blocks.append(
-                        {
-                            "text": line_text,
-                            "font_size": avg_size,
-                            "is_bold": line_bold,
-                            "page_idx": page_idx,
-                            "bbox": [round(c, 1) for c in line_bbox],
-                            "page_height": page_height,
-                            "chunk_type": "text",
-                        }
+                    page_elems.append(
+                        (
+                            line_bbox[1],
+                            {
+                                "text": line_text,
+                                "font_size": avg_size,
+                                "is_bold": line_bold,
+                                "page_idx": page_idx,
+                                "bbox": [round(c, 1) for c in line_bbox],
+                                "page_height": page_height,
+                                "chunk_type": "text",
+                            },
+                        )
                     )
+
+            # 3. 表格作为整块（type=table），bbox 顶端 y 用于排序
+            for tab in tables:
+                md = _table_to_markdown(tab)
+                if not md:
+                    continue
+                page_elems.append(
+                    (
+                        tab.bbox[1],
+                        {
+                            "text": md,
+                            "font_size": 0.0,
+                            "is_bold": False,
+                            "page_idx": page_idx,
+                            "bbox": [round(c, 1) for c in tab.bbox],
+                            "page_height": page_height,
+                            "chunk_type": "table",
+                        },
+                    )
+                )
+
+            # 4. 按垂直位置排序后追加，保持阅读顺序
+            page_elems.sort(key=lambda e: e[0])
+            all_blocks.extend(b for _, b in page_elems)
         return all_blocks
 
     def _build_markdown(self, blocks: list[dict], body_size: float) -> str:
@@ -160,6 +255,12 @@ class FastParser:
         """
         lines: list[str] = []
         for b in blocks:
+            # 表格块：直接输出 markdown 表格，不参与标题启发式
+            if b["chunk_type"] == "table":
+                lines.append(b["text"])
+                lines.append("")
+                continue
+
             size = b["font_size"]
             text = b["text"]
             ratio = size / body_size if body_size > 0 else 1.0
@@ -172,6 +273,12 @@ class FastParser:
                 heading_level = 3
             else:
                 heading_level = 0  # 正文
+
+            # 字号判为正文时，兜底看中文序号标题（一、/第X章/第X节），带长度护栏
+            if heading_level == 0:
+                cn_level = chinese_heading_level(text)
+                if cn_level is not None:
+                    heading_level = cn_level
 
             if heading_level > 0:
                 b["chunk_type"] = "title"

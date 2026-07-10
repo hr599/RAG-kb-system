@@ -55,6 +55,46 @@ class InMemoryParsedStorage:
         self._docs[doc_id] = content
 
 
+# 来源分档（C2/C4）：代码类只做最小清洗；公式类不做 NFKC/繁简
+_CODE_SOURCES = {"github"}
+_FORMULA_SOURCES = {"arxiv"}
+
+
+def _rules_for_source(source: str) -> list:  # type: ignore[type-arg]
+    """按来源返回规则函数列表（C2）。
+
+    统一顺序：去页眉→去页码→去乱码→规整标题→去重复段→繁简；按来源裁剪/调参。
+    """
+    if source in _CODE_SOURCES:
+        # 代码：仅去控制字符，不 NFKC；不去页眉页脚/段落去重（代码合法重复、缩进敏感）
+        return [lambda md: rules.remove_garbled_chars(md, apply_nfkc=False)]
+    if source in _FORMULA_SOURCES:
+        # 公式：不 NFKC（保 math 符号）、不繁简；保留结构类规则
+        return [
+            rules.remove_header_footer,
+            rules.remove_page_furniture,
+            lambda md: rules.remove_garbled_chars(md, apply_nfkc=False),
+            rules.normalize_headings,
+            rules.remove_duplicate_paragraphs,
+        ]
+    # 中文默认：全量（NFKC + 繁简有益）
+    return [
+        rules.remove_header_footer,
+        rules.remove_page_furniture,
+        rules.remove_garbled_chars,
+        rules.normalize_headings,
+        rules.remove_duplicate_paragraphs,
+        rules.traditional_to_simplified,
+    ]
+
+
+def _min_chars_for_source(source: str, default: int) -> int:
+    """按来源返回过短阈值（C4）：代码短文件合法，阈值放宽到 1（仅挡真空文件）。"""
+    if source in _CODE_SOURCES:
+        return 1
+    return default
+
+
 @dataclass
 class CleanResult:
     """clean_document 的返回。"""
@@ -93,9 +133,11 @@ def clean_document(
         logger.warning("clean_document: doc_id=%s 不存在", doc_id)
         return result
 
-    # 幂等：已清洗则跳过
-    if doc.cleaning_flags != 0:
-        logger.debug("clean_document: doc_id=%s 已清洗(flags=%d)，跳过", doc_id, doc.cleaning_flags)
+    # 幂等：已清洗（FLAG_CLEANED 置位）或已丢弃（cleaning_discards 有记录）则跳过。
+    # 注意：不能用 cleaning_flags != 0 判定——normalize_headings/去重复段/繁简的 flag=0，
+    # "清洗后无规则命中"的干净文档会一直被当作未清洗（C1 修复）。
+    if doc.cleaning_flags & rules.FLAG_CLEANED or session.get(CleaningDiscard, doc_id) is not None:
+        logger.debug("clean_document: doc_id=%s 已清洗，跳过", doc_id)
         result.cleaning_flags = doc.cleaning_flags
         return result
 
@@ -111,14 +153,12 @@ def clean_document(
         logger.info("clean_document: doc_id=%s 内容为空，丢弃", doc_id)
         return result
 
-    # 依次跑文档级规则（顺序：去页眉→去乱码→规整标题→去重复段→繁简）
-    rule_fns = [
-        rules.remove_header_footer,
-        rules.remove_garbled_chars,
-        rules.normalize_headings,
-        rules.remove_duplicate_paragraphs,
-        rules.traditional_to_simplified,
-    ]
+    # 按来源选规则集与阈值（C2/C4）：
+    #   代码(github)：只去控制字符，不 NFKC/不繁简/不动结构（保 grep 精确匹配与代码原貌）
+    #   公式(arxiv)：不 NFKC（保 math-italic/上下标）、不繁简；保留结构类规则
+    #   中文(cninfo/office_synth 等)：全量（NFKC 全角→半角、繁→简有益）
+    rule_fns = _rules_for_source(doc.source)
+    eff_min_chars = _min_chars_for_source(doc.source, min_chars)
 
     flags = 0
     for rule_fn in rule_fns:
@@ -130,7 +170,7 @@ def clean_document(
             result.removed_lines += stats.removed_lines
 
     # 规则4：清洗后过短判定（整文档丢弃）
-    if rules.is_too_short(md, min_chars=min_chars):
+    if rules.is_too_short(md, min_chars=eff_min_chars):
         result.discarded = True
         result.discard_reason = "too_short"
         result.cleaning_flags = flags
@@ -138,17 +178,17 @@ def clean_document(
             CleaningDiscard(
                 doc_id=doc_id,
                 discard_reason="too_short",
-                detail=f"清洗后正文 < {min_chars} 字符",
+                detail=f"清洗后正文 < {eff_min_chars} 字符",
             )
         )
-        # 仍写回清洗后的内容（即使丢弃，保留清洗痕迹），但不置 cleaning_flags
-        # （cleaning_flags=0 + cleaning_discards 记录表示"清洗后丢弃"）
+        # 仍写回清洗后的内容（即使丢弃，保留清洗痕迹）；幂等靠 cleaning_discards 记录
         storage.write_content_md(doc_id, md)
         logger.info("clean_document: doc_id=%s 清洗后过短，丢弃", doc_id)
         return result
 
-    # 正常完成：写回 + 置标志位
+    # 正常完成：写回 + 置标志位（含 FLAG_CLEANED，无条件标记已清洗，C1）
     storage.write_content_md(doc_id, md)
+    flags |= rules.FLAG_CLEANED
     doc.cleaning_flags = flags
     result.cleaning_flags = flags
     logger.info(

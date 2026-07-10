@@ -8,8 +8,14 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from clean.pipeline import InMemoryParsedStorage, clean_document, is_cleaned
-from clean.rules import FLAG_GARBLED, FLAG_HEADER_FOOTER
+from clean.pipeline import (
+    InMemoryParsedStorage,
+    _min_chars_for_source,
+    _rules_for_source,
+    clean_document,
+    is_cleaned,
+)
+from clean.rules import FLAG_CLEANED, FLAG_GARBLED, FLAG_HEADER_FOOTER
 from ingest.models import CleaningDiscard, Document
 
 
@@ -50,8 +56,11 @@ def test_clean_document_normal(db_session) -> None:  # type: ignore[no-untyped-d
 
 
 def test_clean_document_discard_too_short(db_session) -> None:  # type: ignore[no-untyped-def]
-    """过短文档被丢弃，入 cleaning_discards。"""
-    doc = _make_doc(db_session, source="github")
+    """过短文档被丢弃，入 cleaning_discards（用 cninfo，受 100 字阈值约束）。
+
+    注意：github 走 C4 放宽阈值(=1)不适用于此路径，见 test_clean_github_short_not_discarded。
+    """
+    doc = _make_doc(db_session, source="cninfo")
     storage = InMemoryParsedStorage()
     storage.set(doc.doc_id, "# 标题\n| 表 |")  # 仅标题+表格标记，正文极短
 
@@ -128,6 +137,79 @@ def test_clean_document_nonexistent_doc(db_session) -> None:  # type: ignore[no-
     result = clean_document(session=db_session, storage=storage, doc_id=uuid4())
     assert not result.cleaned
     assert not result.discarded
+
+
+# ── C1：无规则命中也标记已清洗（幂等修复）─────────────────────────
+def test_clean_marks_cleaned_when_no_rule_fires(db_session) -> None:  # type: ignore[no-untyped-def]
+    """干净文档（无任何规则命中）也置 FLAG_CLEANED，重跑跳过（C1 核心）。"""
+    doc = _make_doc(db_session)
+    storage = InMemoryParsedStorage()
+    # 无页眉重复、无乱码、无重复段：所有 flag 都不置位，但应被标记已清洗
+    storage.set(doc.doc_id, "# 标题\n\n" + "这是一段独一无二且足够长的正文内容用于避免过短判定。" * 6)
+
+    r1 = clean_document(session=db_session, storage=storage, doc_id=doc.doc_id)
+    db_session.commit()
+    assert not r1.discarded
+    # 关键：即使内容型 flag 为 0，FLAG_CLEANED 也置位
+    assert r1.cleaning_flags & FLAG_CLEANED
+    db_session.refresh(doc)
+    assert doc.cleaning_flags & FLAG_CLEANED
+
+    # 重跑跳过
+    r2 = clean_document(session=db_session, storage=storage, doc_id=doc.doc_id)
+    assert not r2.cleaned
+
+
+# ── C2：按来源分档 NFKC/繁简 ──────────────────────────────────────
+def test_rules_for_source_profiles() -> None:
+    """代码只 1 条规则；公式无繁简(5 条)；中文全量(6 条)。"""
+    assert len(_rules_for_source("github")) == 1
+    assert len(_rules_for_source("arxiv")) == 5
+    assert len(_rules_for_source("cninfo")) == 6
+    assert len(_rules_for_source("office_synth")) == 6
+
+
+def test_clean_github_preserves_fullwidth(db_session) -> None:  # type: ignore[no-untyped-def]
+    """github 代码不做 NFKC：全角字符原样保留（保 grep 精确匹配）。"""
+    doc = _make_doc(db_session, source="github")
+    storage = InMemoryParsedStorage()
+    storage.set(doc.doc_id, "ＡＢＣ１２３ 全角保留测试" * 3)  # 全角字母数字
+
+    clean_document(session=db_session, storage=storage, doc_id=doc.doc_id)
+    db_session.commit()
+    out = storage.read_content_md(doc.doc_id)
+    assert "ＡＢＣ１２３" in out  # 未被 NFKC 归一成 ABC123
+
+
+def test_clean_cninfo_applies_nfkc(db_session) -> None:  # type: ignore[no-untyped-def]
+    """cninfo 中文文档做 NFKC：全角 → 半角。"""
+    doc = _make_doc(db_session, source="cninfo")
+    storage = InMemoryParsedStorage()
+    storage.set(doc.doc_id, "营业收入ＡＢＣ１２３的规范化测试内容需要足够长以免过短。" * 3)
+
+    clean_document(session=db_session, storage=storage, doc_id=doc.doc_id)
+    db_session.commit()
+    out = storage.read_content_md(doc.doc_id)
+    assert "ABC123" in out  # NFKC 归一
+    assert "ＡＢＣ" not in out
+
+
+# ── C4：短文档阈值按来源分档 ──────────────────────────────────────
+def test_min_chars_for_source() -> None:
+    assert _min_chars_for_source("github", 100) == 1
+    assert _min_chars_for_source("cninfo", 100) == 100
+
+
+def test_clean_github_short_not_discarded(db_session) -> None:  # type: ignore[no-untyped-def]
+    """github 短代码/短配置不被丢弃（C4）。"""
+    doc = _make_doc(db_session, source="github")
+    storage = InMemoryParsedStorage()
+    storage.set(doc.doc_id, "PORT=8080")  # 极短配置，<100 字
+
+    result = clean_document(session=db_session, storage=storage, doc_id=doc.doc_id)
+    db_session.commit()
+    assert not result.discarded  # 不丢
+    assert result.cleaning_flags & FLAG_CLEANED
 
 
 def test_is_cleaned_query(db_session) -> None:  # type: ignore[no-untyped-def]

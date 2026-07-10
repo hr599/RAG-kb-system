@@ -77,15 +77,20 @@ for _e in (
 PDF_TEXT_RATIO_THRESHOLD = 0.7
 
 
-def detect_pdf_text_ratio(content: bytes, sample_pages: int = 5) -> float:
-    """检测 PDF 文本层可提取字符占比(v2 §3.1 / 设计文档 §4.1)。
+# 每页平均可提取字符数 ≥此值 → 判为有文本层(fast path)。
+# 扫描件 OCR 前文本层为空(0-10 字符/页),数字原生 PDF 通常 >100。
+# 50 是保守阈值:低于此值大概率是扫描件/图片为主。
+PDF_CHARS_PER_PAGE_THRESHOLD = 50
 
-    抽样前 sample_pages 页,计算「PyMuPDF 可提取字符」相对「页面面积启发」的占比。
-    >70% → 有文本层(fast path);否则 → 扫描/复杂版面(VLM path)。
+
+def detect_pdf_text_ratio(content: bytes, sample_pages: int = 5) -> float:
+    """检测 PDF 文本层可提取性(v2 §3.1 / 设计文档 §4.1)。
+
+    返回抽样页的「平均每页可提取字符数 / 阈值」(0.0-1.0+),≥1.0 → 有文本层。
+    用每页字符数而非面积密度:扫描件 OCR 前 ~0 字符/页,数字原生 PDF >100/页,
+    区分度高且不受页面尺寸影响。
 
     懒导入 PyMuPDF:未安装时回退保守判定(返回 0.0 → 走 VLM,更安全)。
-    占比估算:用每页可提取文本长度 / max(页面积/100, 1) 的均值。这是启发式,
-    旨在区分"纯文本层 PDF"与"扫描件/图像为主 PDF",不追求精确。
     """
     try:
         import fitz  # PyMuPDF,懒导入
@@ -103,20 +108,17 @@ def detect_pdf_text_ratio(content: bytes, sample_pages: int = 5) -> float:
         doc.close()
         return 0.0
 
-    ratios = []
+    char_counts = []
     n = min(sample_pages, doc.page_count)
     for i in range(n):
         page = doc.load_page(i)
         text = page.get_text("text").strip()
-        rect = page.rect
-        # 启发式:每 100 平方单位约 1 个字符为"中等密度文本页"
-        area_norm = max(rect.width * rect.height / 100, 1.0)
-        # 文本密度:可提取字符数 / 面积归一化。clamp 到 [0, 1]
-        density = min(len(text) / area_norm, 1.0) if text else 0.0
-        ratios.append(density)
+        char_counts.append(len(text))
     doc.close()
 
-    return sum(ratios) / len(ratios) if ratios else 0.0
+    avg_chars = sum(char_counts) / len(char_counts) if char_counts else 0.0
+    # 归一化到 [0, 1+]:avg_chars / threshold。>1.0 表示超过阈值,有文本层。
+    return avg_chars / PDF_CHARS_PER_PAGE_THRESHOLD
 
 
 def is_text_layer_pdf(content: bytes, threshold: float = PDF_TEXT_RATIO_THRESHOLD) -> bool:

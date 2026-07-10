@@ -40,15 +40,21 @@ logger = logging.getLogger(__name__)
 
 
 def _build_parser_map(settings) -> dict[ParseRoute, Parser]:  # type: ignore[no-untyped-def]
-    """构建路由→解析器映射。本轮只注入 VLM(连云 GPU)。"""
+    """构建路由→解析器映射。
+
+    FAST:本机 CPU(PyMuPDF 提取文本层),数字原生 PDF 秒级完成
+    VLM:云 GPU(MinerU),扫描件/复杂版面走此路
+    """
+    from parse.parsers.fast import FastParser
     from parse.parsers.vlm import VlmParser
 
+    fast = FastParser()
     vlm = VlmParser(
         ssh_host=settings.parse_ssh_host,
         remote_workdir=settings.parse_remote_workdir,
         timeout_sec=settings.parse_doc_timeout_sec,
     )
-    return {ParseRoute.VLM: vlm}
+    return {ParseRoute.FAST: fast, ParseRoute.VLM: vlm}
 
 
 def _setup_db_and_storage(args):  # type: ignore[no-untyped-def]
@@ -67,23 +73,39 @@ def _setup_db_and_storage(args):  # type: ignore[no-untyped-def]
     return SessionLocal, storage, settings
 
 
-def _route_only_check(session, doc_ids: list[UUID]) -> int:  # type: ignore[no-untyped-def]
-    """仅路由判定,打印分布,不实际解析。"""
+def _route_only_check(session, doc_ids: list[UUID], storage) -> int:  # type: ignore[no-untyped-def]
+    """仅路由判定,打印分布,不实际解析。
+
+    PDF 需读原始字节做文本层检测(fast vs VLM),从 storage(raw 桶)取。
+    """
     from collections import Counter
 
+    from ingest.storage import raw_object_key
+
     counts: Counter[str] = Counter()
+    no_raw = 0
     for doc_id in doc_ids:
         doc = session.get(Document, doc_id)
         if doc is None:
             continue
-        # ext 推断(与 core._ext_from_mime 一致)
         ext = _infer_ext(doc)
-        route = route_document(ext=ext, mime=doc.mime)
+        # PDF 需要 content_sample 做文本层检测
+        content_sample = None
+        if ext == "pdf" and hasattr(storage, "read_raw_by_key"):
+            raw_key = raw_object_key(doc.source, doc.sha256, ext)
+            content_sample = storage.read_raw_by_key(raw_key)
+        elif ext == "pdf" and hasattr(storage, "read_raw"):
+            content_sample = storage.read_raw(doc_id)
+        if ext == "pdf" and content_sample is None:
+            no_raw += 1
+        route = route_document(ext=ext, mime=doc.mime, content_sample=content_sample)
         counts[str(route)] += 1
     print("=== 路由分布 ===")
     for route, n in counts.most_common():
         print(f"  {route}: {n}")
     print(f"  合计: {sum(counts.values())}")
+    if no_raw:
+        print(f"  (其中 {no_raw} 份 PDF 未能读 raw,保守判 VLM)")
     return 0
 
 
@@ -136,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # 仅路由判定
         if args.route_only:
-            return _route_only_check(session, doc_ids)
+            return _route_only_check(session, doc_ids, storage)
 
         # 实际解析
         parser_map = _build_parser_map(settings)

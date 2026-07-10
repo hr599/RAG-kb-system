@@ -131,6 +131,7 @@ def route_document(
     ext: str,
     mime: str | None = None,
     content_sample: bytes | None = None,
+    source: str | None = None,
 ) -> ParseRoute:
     """解析路由判定(设计文档 §4.1 路由表的代码化)。
 
@@ -138,12 +139,15 @@ def route_document(
         ext: 文件扩展名(不含点号,如 "pdf" / "docx" / "md")。
         mime: MIME 类型(辅助判定,可选)。
         content_sample: 原始字节样本(PDF 判定文本层需要;其他类型可空)。
+        source: 文档来源标识(如 cninfo/arxiv)。部分来源需强制路由:
+            arxiv 论文含公式,fast path 会丢失 LaTeX,强制走 VLM。
 
     Returns:
         ParseRoute 枚举值。
 
     路由逻辑:
         - PDF:有文本层(字符占比 >70%)→ fast;否则 → vlm
+        - 但 arxiv 来源强制 VLM(公式识别需要 MinerU)
         - docx/pptx/xlsx → native
         - eml/msg → mail
         - 图片(png/jpg)→ vlm
@@ -151,6 +155,10 @@ def route_document(
         - 未知 ext:mime 兜底,仍未知 → direct(原文透传最安全)
     """
     ext_norm = ext.lower().lstrip(".")
+
+    # 来源强制路由:arxiv 论文公式密集,fast path 会丢失 LaTeX,强制 VLM
+    if source == "arxiv":
+        return ParseRoute.VLM
 
     # PDF 单独走文本层检测
     if ext_norm == "pdf" or (mime and "pdf" in mime):

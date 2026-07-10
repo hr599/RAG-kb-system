@@ -98,7 +98,9 @@ def _route_only_check(session, doc_ids: list[UUID], storage) -> int:  # type: ig
             content_sample = storage.read_raw(doc_id)
         if ext == "pdf" and content_sample is None:
             no_raw += 1
-        route = route_document(ext=ext, mime=doc.mime, content_sample=content_sample)
+        route = route_document(
+            ext=ext, mime=doc.mime, content_sample=content_sample, source=doc.source
+        )
         counts[str(route)] += 1
     print("=== 路由分布 ===")
     for route, n in counts.most_common():

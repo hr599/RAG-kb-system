@@ -99,7 +99,9 @@ def parse_one(
         return result
 
     # 路由判定
-    route = route_document(ext=_ext_from_mime(doc), mime=doc.mime, content_sample=raw_bytes)
+    route = route_document(
+        ext=_ext_from_mime(doc), mime=doc.mime, content_sample=raw_bytes, source=doc.source
+    )
     result.route = route
     logger.info("parse_one: doc_id=%s route=%s ext=%s", doc_id, route, _ext_from_mime(doc))
 

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,27 +40,32 @@ class DedupResult:
     clusters: int = 0  # 近重复簇数
 
 
-def minhash_signature(text: str, num_perm: int = DEFAULT_NUM_PERM) -> str:
-    """计算文本的 MinHash 签名（hex 字符串，存 dedup_key）。
-
-    用 datasketch.MinHash，按 3-gram 字符 shingle。
-    """
-    from datasketch import MinHash
-
-    m = MinHash(num_perm=num_perm)
-    for i in range(max(1, len(text) - 2)):
-        m.update(text[i : i + 3].encode("utf-8"))
-    return m.hashvalues.tobytes().hex()
-
-
 def _compute_minhash(text: str, num_perm: int):
-    """计算 MinHash 对象（内部用）。"""
+    """计算 MinHash 对象（内部用）。按 3-gram 字符 shingle。"""
     from datasketch import MinHash
 
     m = MinHash(num_perm=num_perm)
     for i in range(max(1, len(text) - 2)):
         m.update(text[i : i + 3].encode("utf-8"))
     return m
+
+
+def _sig_from_minhash(m) -> str:  # type: ignore[no-untyped-def]
+    """由 MinHash 对象派生 32 位 dedup_key（md5 of 签名字节）。
+
+    注意：不能直接存 `m.hashvalues.tobytes().hex()`——num_perm=128 时那是 2048
+    字符，远超 chunks.dedup_key 的 VARCHAR(32)（PG 会报 value too long；sqlite 不
+    校验长度所以单测曾漏掉）。这里取签名字节的 md5（32 hex）作稳定短键。
+    """
+    return hashlib.md5(m.hashvalues.tobytes()).hexdigest()
+
+
+def minhash_signature(text: str, num_perm: int = DEFAULT_NUM_PERM) -> str:
+    """计算文本的 MinHash 签名短键（32 位 hex，存 dedup_key）。
+
+    相同文本 → 相同键；不同文本 → 极大概率不同键。
+    """
+    return _sig_from_minhash(_compute_minhash(text, num_perm))
 
 
 def dedup_chunks(
@@ -109,26 +115,38 @@ def dedup_chunks(
         if not text:
             continue
         m = _compute_minhash(text, num_perm)
-        chunk.dedup_key = m.hashvalues.tobytes().hex()  # type: ignore[attr-defined]
+        chunk.dedup_key = _sig_from_minhash(m)
         cid = str(chunk.chunk_id)
         chunk_map[cid] = chunk
         minhashes[cid] = m
         lsh.insert(cid, m)
 
-    # 查询近重复簇，每簇保留首个（确定性排序），其余标记 is_duplicate
+    # 保留者排序键：优先文档内顺序（seq）——语义上"保留首个"，其次 chunk_id 兜底。
+    # 不用裸 sorted(uuid) ——uuid4 随机会让"谁被保留"抖动（旧 flaky 根因）。
+    def _keep_key(cid: str) -> tuple[int, str]:
+        chunk = chunk_map[cid]
+        return (chunk.seq, cid)
+
+    # 查询近重复簇：LSH 是概率结构，query 返回的是候选，不保证真实 Jaccard ≥ 阈值。
+    # 必须用 MinHash.jaccard 复核，滤掉假阳——去重是不可逆操作，误杀=数据丢失。
     processed: set[str] = set()
     for cid, mh in minhashes.items():
         if cid in processed:
             continue
-        similar = lsh.query(mh)
-        if len(similar) <= 1:
+        candidates = lsh.query(mh)
+        verified = [
+            other
+            for other in candidates
+            if other == cid or mh.jaccard(minhashes[other]) >= threshold
+        ]
+        if len(verified) <= 1:
             continue
 
         result.clusters += 1
-        similar_sorted = sorted(similar)  # 确定性：保留字典序最小的
-        keep = similar_sorted[0]
+        cluster_sorted = sorted(verified, key=_keep_key)  # 确定性：seq 最小者为保留者
+        keep = cluster_sorted[0]
         processed.add(keep)
-        for dup_id in similar_sorted[1:]:
+        for dup_id in cluster_sorted[1:]:
             if dup_id in processed:
                 continue
             processed.add(dup_id)

@@ -66,18 +66,23 @@ def _rules_for_source(source: str) -> list:  # type: ignore[type-arg]
     统一顺序：去页眉→去页码→去乱码→规整标题→去重复段→繁简；按来源裁剪/调参。
     """
     if source in _CODE_SOURCES:
-        # 代码：仅去控制字符，不 NFKC；不去页眉页脚/段落去重（代码合法重复、缩进敏感）
-        return [lambda md: rules.remove_garbled_chars(md, apply_nfkc=False)]
+        # 代码：仅去控制字符，不折全角、不压空白（缩进敏感，保 grep 精确匹配与代码原貌）；
+        # 不去页眉页脚/段落去重（代码合法重复、缩进敏感）
+        return [
+            lambda md: rules.remove_garbled_chars(
+                md, normalize_fullwidth=False, squeeze_whitespace=False
+            )
+        ]
     if source in _FORMULA_SOURCES:
-        # 公式：不 NFKC（保 math 符号）、不繁简；保留结构类规则
+        # 公式：不折全角（保 math 符号/上下标）、不繁简；保留结构类规则
         return [
             rules.remove_header_footer,
             rules.remove_page_furniture,
-            lambda md: rules.remove_garbled_chars(md, apply_nfkc=False),
+            lambda md: rules.remove_garbled_chars(md, normalize_fullwidth=False),
             rules.normalize_headings,
             rules.remove_duplicate_paragraphs,
         ]
-    # 中文默认：全量（NFKC + 繁简有益）
+    # 中文默认：全量（折全角 alnum + 繁简有益；中文标点保全角）
     return [
         rules.remove_header_footer,
         rules.remove_page_furniture,

@@ -58,13 +58,33 @@ def test_fast_parser_build_markdown_promotes_cn_heading() -> None:
     PyMuPDF 生成的 PDF 无法渲染中文字形，故中文路径直接测 _build_markdown。
     """
     blocks = [
-        {"text": "一、项目背景", "font_size": 12.0, "is_bold": False, "page_idx": 0,
-         "bbox": [0, 0, 0, 0], "page_height": 800, "chunk_type": "text"},
-        {"text": "这是正文段落，字号与标题相同，仅靠序号识别。", "font_size": 12.0,
-         "is_bold": False, "page_idx": 0, "bbox": [0, 0, 0, 0], "page_height": 800,
-         "chunk_type": "text"},
-        {"text": "二、项目目标", "font_size": 12.0, "is_bold": False, "page_idx": 0,
-         "bbox": [0, 0, 0, 0], "page_height": 800, "chunk_type": "text"},
+        {
+            "text": "一、项目背景",
+            "font_size": 12.0,
+            "is_bold": False,
+            "page_idx": 0,
+            "bbox": [0, 0, 0, 0],
+            "page_height": 800,
+            "chunk_type": "text",
+        },
+        {
+            "text": "这是正文段落，字号与标题相同，仅靠序号识别。",
+            "font_size": 12.0,
+            "is_bold": False,
+            "page_idx": 0,
+            "bbox": [0, 0, 0, 0],
+            "page_height": 800,
+            "chunk_type": "text",
+        },
+        {
+            "text": "二、项目目标",
+            "font_size": 12.0,
+            "is_bold": False,
+            "page_idx": 0,
+            "bbox": [0, 0, 0, 0],
+            "page_height": 800,
+            "chunk_type": "text",
+        },
     ]
     md = FastParser()._build_markdown(blocks, body_size=12.0)
     assert "## 一、项目背景" in md
@@ -77,8 +97,15 @@ def test_fast_parser_cn_heading_does_not_override_fontsize() -> None:
     """字号已判为标题的行不被中文兜底降级（大字号 H1 仍是 H1）。"""
     _ = uuid4()
     blocks = [
-        {"text": "第一章 总则", "font_size": 24.0, "is_bold": False, "page_idx": 0,
-         "bbox": [0, 0, 0, 0], "page_height": 800, "chunk_type": "text"},
+        {
+            "text": "第一章 总则",
+            "font_size": 24.0,
+            "is_bold": False,
+            "page_idx": 0,
+            "bbox": [0, 0, 0, 0],
+            "page_height": 800,
+            "chunk_type": "text",
+        },
     ]
     md = FastParser()._build_markdown(blocks, body_size=12.0)
     assert "# 第一章 总则" in md  # 24/12=2.0 → 字号判 H1，保持

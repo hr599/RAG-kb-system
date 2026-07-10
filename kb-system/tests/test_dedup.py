@@ -121,7 +121,11 @@ def test_dedup_exact_duplicates(db_session) -> None:  # type: ignore[no-untyped-
 
 
 def test_dedup_sets_dedup_key(db_session) -> None:  # type: ignore[no-untyped-def]
-    """去重后 chunk 有 dedup_key（MinHash 签名）。"""
+    """去重后 chunk 有 dedup_key，且长度恰为 32（放得进 chunks.dedup_key VARCHAR(32)）。
+
+    回归：曾直接存 m.hashvalues.tobytes().hex()（num_perm=128 → 2048 字符），
+    在 PG 会 value too long；sqlite 不校验长度所以单测漏掉。现改存 md5 短键（32 位）。
+    """
     text = "为每个chunk计算MinHash签名并存储用于后续比对验证去重效果。"
     doc = _make_doc_with_chunks(db_session, [text, text])
     chunks = list(db_session.scalars(select(Chunk).where(Chunk.doc_id == doc.doc_id)).all())
@@ -133,7 +137,40 @@ def test_dedup_sets_dedup_key(db_session) -> None:  # type: ignore[no-untyped-de
     for c in chunks:
         db_session.refresh(c)
         assert c.dedup_key is not None
-        assert len(c.dedup_key) > 0
+        assert len(c.dedup_key) == 32  # md5 hexdigest，正好 VARCHAR(32)
+
+
+def test_minhash_signature_length_32() -> None:
+    """签名短键长度恒为 32（VARCHAR(32) 约束的回归护栏）。"""
+    assert len(minhash_signature("任意文本内容都应产生 32 位短键")) == 32
+
+
+def test_dedup_keeper_is_deterministic_by_seq(db_session) -> None:  # type: ignore[no-untyped-def]
+    """近重复簇的保留者恒为 seq 最小的 chunk，与随机 chunk_id 无关（修既有 flaky）。
+
+    回归：旧实现用 sorted(uuid) 定保留者，uuid4 随机 → 谁被保留每次抖动。
+    多次重建同样内容，保留者必须始终是 seq=0 的那个。
+    """
+    base = (
+        "本季度公司营业收入达到人民币壹佰贰拾亿元，同比增长百分之十五，主要系核心业务持续增长所致。"
+        "其中主营业务收入贡献最大，达到总营收的百分之八十以上。公司管理层表示，未来将继续加大研发投入。"
+    )
+    near_dup = base.replace("百分之十五", "百分之十六")
+
+    for _ in range(5):  # 多轮：若靠 uuid 排序会抖动
+        doc = _make_doc_with_chunks(db_session, [base, near_dup])
+        chunks = list(
+            db_session.scalars(
+                select(Chunk).where(Chunk.doc_id == doc.doc_id).order_by(Chunk.seq)
+            ).all()
+        )
+        text_map = {chunks[0].chunk_id: base, chunks[1].chunk_id: near_dup}
+        dedup_chunks(session=db_session, text_provider=lambda cid, tm=text_map: tm.get(cid, ""))
+        db_session.commit()
+        for c in chunks:
+            db_session.refresh(c)
+        assert not chunks[0].is_duplicate  # seq=0 恒为保留者
+        assert chunks[1].is_duplicate  # seq=1 恒被标记
 
 
 def test_dedup_skips_non_text_chunks(db_session) -> None:  # type: ignore[no-untyped-def]

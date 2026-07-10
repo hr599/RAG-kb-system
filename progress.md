@@ -4,7 +4,7 @@
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
 | 更新日期 | 2026-07-10 |
-| 当前阶段 | **M2 解析达产完成**（1239/1239 全解析、DoD 5/5 达标）。清洗环节 clean 模块就绪，待实跑（优化待办见 §7.1、架构增强见 §7.2） |
+| 当前阶段 | **M2 解析达产完成**（1239/1239 全解析、DoD 5/5）+ **clean 全量实跑完成**（1239/1239 doc 级清洗、0 丢弃；实跑前 code review 修 D1–D5、实跑效果驱动修 D6–D7，见 §7.3/§7.4）。下一站 M3 索引 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -259,7 +259,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | 7 | 原计划无独立数据清洗环节（仅 SHA256 去重 + M5 PII/安全清洗） | 页眉页脚/乱码/近似去重等空白 | ✅ **清洗阶段已补**：新增 `clean/` 模块（6 条文档级规则 + chunk MinHash 去重），插入 M2 B 点；32 单测 |
 | 8 | `sha256 UNIQUE` 约束与版本治理设计冲突 | 内容变=新文档，version 字段无法 bump | ✅ **schema 已对齐**（migration 0003：`logical_key`/`is_current` + 复合唯一 `UNIQUE(logical_key, version)` + 部分唯一索引；ORM + 设计文档 §3.3.1/§5.5 + v2 §4.4 同步改"多行版本+is_current 指针切换"模型；ingest_one 加 `logical_key` 兜底取 sha256，dedup 分支不动）。reingest 代码（logical_key 命中但 sha256 不同 → 新版本插入+指针切换）留私有化阶段（连接器提供真实业务键时）。M3 影响：对账 job count 过滤升级为 `is_current AND indexed`（老版本 chunk 不计入对账基数），此 row 不再是 M3 阻塞项 |
 | 9 | FastParser 字号启发式把页码（"N / 264"）误升成 `### 标题`，实测 ~40% cninfo 年报中招（每份 100–291 个），污染 chunking 依赖的 H1–H3 结构 | 命中 M2 标题层级 DoD ≥90% + M3 chunking 切分 | ✅ **已修（2026-07-10）**：`parse/parsers/fast.py` 源头丢弃页码 furniture（`_is_page_furniture`，兼容 `N/M`/`第N页`/`- 5 -`）+ clean 兜底规则 `remove_page_furniture`；3 份实测 291/225/128→0，残留裸页码 0；768 份 fast-path cninfo 已重解析（7 份 VLM 产出无此问题，保持）。回归测试 fast +9 / clean +3 |
-| 10 | `test_dedup.py::test_dedup_marks_near_duplicates` 全量套件里偶发失败、单跑必过（既有 flaky，本会话未碰 dedup） | 测试可信度（非功能缺陷） | 根因：测试用 `uuid4()` 随机 chunk_id，近重复簇"保留字典序最小者"，断言却盯特定 chunk → 谁被保留随 UUID 波动。改用固定 chunk_id 或断言"簇内恰一个非重复"即可。M3 dedup 实跑前修 |
+| 10 | `test_dedup.py::test_dedup_marks_near_duplicates` 全量套件里偶发失败、单跑必过（既有 flaky） | 测试可信度（非功能缺陷） | ✅ **已修（2026-07-10，见 §7.3 D4）**：根因是 dedup 保留者用 `sorted(uuid)`、uuid4 随机 → 谁被保留波动。保留者策略改为按 `chunk.seq` 最小（语义"保留首个"）+ chunk_id 兜底，确定性；新增 5 轮重跑护栏测试。全量套件连跑 5 次零抖动 |
 
 ---
 
@@ -289,6 +289,57 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 |---|---|---|---|
 | A1 | **送 LLM 前上下文裁剪**：现 rerank → `attach_parents` 回填 parent，无裁剪 | M4 生成 | **非架构缺口，属 measure-first 调参级增强**。本规模（1000 份 + 32k 上下文）token 不是瓶颈，真实收益是**降噪提 faithfulness/引用精度**而非省 token。**风险**：句级裁剪破坏表格/代码/指代（删定义句致保留句不可解读），对刚还原的财报表格尤危。**前置**：先在 golden set 上验证上下文噪声是否确实拉低 faithfulness；证实才做，且**按 block 粒度裁剪、表格/代码整块保留**，复用现有 reranker 打分零新依赖。不满足证据不做。 |
 | A2 | **用户追问作隐式负反馈**：现反馈仅显式 👍/👎（真实点击率通常 <5%），追问/改写这一失败信号被浪费 | M9 反馈闭环 | **成立且低成本**：同一 conversation 内短时重问语义高相似问题（embedding 相似度阈值）→ 标 `implicit_negative`，复用现有 feedback 快照管线。**风险**：须区分"改写重问同一问题（不满）"vs"顺势追问更深（满意的 drill-down）"，否则误报污染标注队列。**护栏**：隐式信号进**独立低置信队列**，人工评审后才可进 golden set，不自动提级；§5.4 多轮意图解析可复用做此区分。 |
+
+---
+
+## §7.3 clean 模块实跑前 code review 修复（2026-07-10）
+
+**背景**：实跑 `clean.cli` 前对 `clean/` 做专业审阅，发现 2 个必炸项 + 3 个正确性/文档隐患。全部修复并补回归测试；clean 相关 48 用例、全量 185 用例通过，flaky 归零。
+
+| # | 问题 | 严重度 | 修复 | 回归测试 |
+|---|---|---|---|---|
+| D1 | `chunks.dedup_key` 为 `VARCHAR(32)`，但 `dedup.py` 存 `hashvalues.tobytes().hex()`（num_perm=128 → **2048 字符**）。PG 上 `value too long`，sqlite 不校验长度 → 单测漏掉、生产必崩 | 🔴 必炸 | dedup_key 改存签名字节的 **md5 短键（32 hex）**；`minhash_signature`/`_sig_from_minhash` 统一收敛（[dedup.py](kb-system/clean/dedup.py)） | `test_dedup_sets_dedup_key` 断言 `len==32` + `test_minhash_signature_length_32` |
+| D2 | github 代码缩进被压平：`remove_garbled_chars` 的 `[ \t]{3,}→2空格` 不受 `apply_nfkc` 控制、照跑，破坏 Python/YAML 缩进，打脸 C2 的"保 grep 精确匹配"（M4 DoD） | 🔴 必炸 | 加 `squeeze_whitespace` 参数，github 档传 `False`（仅去控制/零宽字符，不动空白）（[rules.py:148](kb-system/clean/rules.py:148)、[pipeline.py:68](kb-system/clean/pipeline.py:68)） | `test_remove_garbled_chars_preserves_code_indentation` + `test_clean_github_preserves_code_indentation` |
+| D3 | `remove_duplicate_paragraphs` 不豁免标题段，跨 section 合法重复的长标题（≥20 字符）被删 → 破坏 chunking 依赖的 H1–H3（违反模块自立铁律） | 🟡 正确性 | 去重循环豁免 `#` 开头段（与 `remove_header_footer` 一致）（[rules.py:246](kb-system/clean/rules.py:246)） | `test_remove_duplicate_paragraphs_keeps_duplicate_headings` |
+| D4 | LSH `query()` 返回的是概率候选、不保证真实 Jaccard ≥ 阈值，直接标 `is_duplicate` → 假阳误杀（不可逆数据丢失）；且保留者用 `sorted(uuid)` 随机抖动（§7 #10 flaky 同源） | 🟡 正确性 | 候选补 `MinHash.jaccard` 复核再标记；保留者改按 `seq` 确定性（[dedup.py](kb-system/clean/dedup.py)） | `test_dedup_keeper_is_deterministic_by_seq`（5 轮）+ 既有阈值测试 |
+| D5 | `normalize_headings` 规则3 注释称"连续同级标题合并/保留第一个"，实际两个标题都保留、只压间距 → 注释误导 | ⚪ 文档 | 更正注释为"只规整间距、不删标题"（[rules.py:199](kb-system/clean/rules.py:199)） | `test_normalize_headings_keeps_both_adjacent_headings` |
+
+**执行顺序澄清**：`dedup_chunks` 是 C 点（chunking 之后）操作，依赖 `chunks` 表有数据——属 M3。本轮实跑只跑 doc 级 `clean.pipeline`（B 点），chunk 去重待 M3 chunking 落地。
+
+---
+
+## §7.4 clean 实跑抽样 + 效果驱动的两处修复（2026-07-10）
+
+**方式**：新增探针 `clean/_sample_probe.py`（dry-run 只读预览 / `--commit` 真跑，per-source before/after diff）。先 dry-run 看 4 来源各 2 份的效果，据实测又修 2 处规则，再抽样 `--commit`，最后 `clean.cli --source X` 全量落库。走 localhost 映射端口连真 PG+MinIO。
+
+**全量实跑结果（2026-07-10）**：**1239/1239 全部 doc 级清洗、0 丢弃、0 跳过**。按来源 flags 分布（16=CLEANED/1=页眉/2=去乱码或折全角）：
+- **github 200 全为 16**（零改动）——代码原貌完整保留，D2 修复真实语料确认 ✓
+- **cninfo 775**：752 命中去页眉（17/19）、485 含全角折叠——年报特征符合预期
+- **arxiv 204**：112 含去乱码/压空白（不折全角，公式保真 ✓）、16 去页眉
+- **office_synth 60**：58 纯 CLEANED、2 含全角折叠
+- `cleaning_discards` = 0（无一份被判过短丢弃）
+
+**逐来源实测效果**：
+
+| 来源 | 解析器 | 效果 | 结论 |
+|---|---|---|---|
+| cninfo | fast/native | doc1: 3898→3569 行（去页眉 -151、去重复段 -24）；doc2: -4 页眉 | 页眉/重复段清理真实有效 |
+| arxiv | vlm | 零改动（不折全角、公式完好） | 公式路径未被误伤 ✓ |
+| github | direct | 零改动（缩进/全角保留） | D2 修复真实数据确认 ✓ |
+| office_synth | native | 仅全角 alnum 折半角、标点保留 | 符合预期 |
+
+**效果驱动修复（均带回归测试）**：
+
+| # | 问题（实测发现） | 修复 | 回归测试 |
+|---|---|---|---|
+| D6 | **NFKC 折叠中文标点**：全量 NFKC 把全角 `，：；（）` 折成 ASCII `,:;()`，与保留全角的 `。、` 混用 → 中文行文不一致、引用展示"坏掉"，波及 835 份中文档、diff 噪声淹没结构性改动 | 弃 NFKC，改 `_fold_fullwidth_alnum`：**只折全角字母/数字/空格**，保留中文标点；`apply_nfkc` 参数更名 `normalize_fullwidth`；`changed` 判定改为按内容变化（等长替换 NFKC 折叠不会被漏判） | `test_remove_garbled_chars_folds_fullwidth_alnum_keeps_punct` 等 3 项 |
+| D7 | **header_footer 误删实质内容**：全文频次去重（解析后无"页"概念）把年报里合法重复的会计政策长句、附注标签、`<table>` 表格行当页眉页脚删（实测某年报 155 行里混有 3× 会计政策句 + 表格行） | 加长度上限护栏 `HEADER_FOOTER_MAX_LEN=40`（只 8–40 字的短行算 furniture 候选）+ 跳过 `<` 开头 markup 行；长句/表格受保护（长句改由 rule5 段落去重按"重复模板"处理，非破坏性） | `test_remove_header_footer_preserves_long_repeated_content` / `_skips_html_table_rows` / `_removes_short_furniture` |
+
+**幂等验证**：对已清洗 doc 重跑 `--commit`，`FLAG_CLEANED` guard 命中、零改动、跳过。
+
+**测试**：clean 相关新增至 D1–D7 全覆盖；**全量 190 passed，flaky 归零**（会话初 171+1flaky）。ruff check/format 干净。
+
+**遗留观察（非缺陷，记备查）**：rule5 段落去重会把年报里 verbatim 重复的会计政策段/附注标签去到首处——多为冗余样板，keep-first 合理；更精细的跨节内容去重是 chunk 级 MinHash（C 点 /M3）的职责，doc 级不深究。若后续发现伤检索，再在 M4 golden set 上决策。
 
 ---
 

@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -23,6 +22,10 @@ FLAG_CLEANED = 16  # 已清洗标记（无条件置位，与"命中了哪些规�
 # 默认阈值（可配置，实际数据复核后调参）
 MIN_CONTENT_CHARS = 100  # 规则4：正文 < 此值则整文档丢弃
 HEADER_FOOTER_MIN_REPEAT = 3  # 规则1：行重复出现 ≥ 此值视为页眉页脚
+# 规则1：只有 8 ≤ 长度 ≤ 此上限的重复行才算页眉页脚候选。上限护栏是实跑复核后加的——
+# 年报里会计政策句/附注/表格行本就合法重复（解析后无"页"概念，频次去重会误删），
+# 长行几乎必是实质内容而非版面家具，故设长度上限保护它们。
+HEADER_FOOTER_MAX_LEN = 40
 DUP_PARA_MIN_LEN = 20  # 规则5：段落长度 ≥ 此值才参与去重（太短的重复保留）
 
 
@@ -63,16 +66,18 @@ def remove_header_footer(md: str) -> tuple[str, RuleStats]:
     line_counts: Counter[str] = Counter()
     for line in lines:
         stripped = line.strip()
-        # 跳过空行、标题行（# 开头）、表格行（|）、代码围栏
+        # 跳过空行、标题行（# 开头）、markdown/HTML 表格行（|、<）、代码围栏
         if (
             not stripped
             or stripped.startswith("#")
             or stripped.startswith("|")
+            or stripped.startswith("<")
             or stripped.startswith("```")
         ):
             continue
-        # 只统计有一定长度的行（避免误杀短词）
-        if len(stripped) >= 8:
+        # 只统计"版面家具"长度区间的行（避免误杀短词；上限保护会计政策句/附注/表格等
+        # 合法重复的长实质内容——实跑复核发现全文频次去重会误删它们）
+        if HEADER_FOOTER_MAX_LEN >= len(stripped) >= 8:
             line_counts[stripped] += 1
 
     # 找出高频重复行（页眉页脚候选）
@@ -145,32 +150,67 @@ _GARBLED_CHAR_RE = re.compile(
 )
 
 
-def remove_garbled_chars(md: str, apply_nfkc: bool = True) -> tuple[str, RuleStats]:
+# 全角 ASCII 区（U+FF01–FF5E）到半角的码位偏移
+_FULLWIDTH_OFFSET = 0xFEE0
+
+
+def _fold_fullwidth_alnum(s: str) -> str:
+    """只把全角字母/数字/全角空格折成半角，保留中文标点原样。
+
+    刻意不用 unicodedata.normalize("NFKC")：NFKC 会把全角 ASCII 区的标点
+    `，：；（）％！？`（U+FF01–FF5E）也折成半角 `,:;()%!?`，但 CJK 标点
+    `。、《》""`（U+3000 区）保持全角 → 中文句子里 `,` 与 `。、` 混用，
+    既不自然、又在引用展示时显得坏掉。这里只折 alnum + 全角空格。
+    """
+    out: list[str] = []
+    for ch in s:
+        o = ord(ch)
+        if 0xFF21 <= o <= 0xFF3A or 0xFF41 <= o <= 0xFF5A or 0xFF10 <= o <= 0xFF19:
+            out.append(chr(o - _FULLWIDTH_OFFSET))  # 全角 A-Z / a-z / 0-9 → 半角
+        elif o == 0x3000:  # 全角空格 → 半角空格
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def remove_garbled_chars(
+    md: str, normalize_fullwidth: bool = True, squeeze_whitespace: bool = True
+) -> tuple[str, RuleStats]:
     """过滤非打印字符、控制符、零宽字符（OCR/PDF 提取常见噪声）。
 
     保留：tab(\t)、换行(\n)、回车(\r)、常用标点、中文、字母数字。
     典型场景：arxiv/cninfo PDF 提取出的零宽字符、损坏文本层的乱码占位。
 
     Args:
-        apply_nfkc: 是否做 NFKC 规范化。中文文档开（全角→半角有益）；
-            代码（伤全角字面量/grep）与公式（改写 math-italic/上下标）关闭。
+        normalize_fullwidth: 是否把全角字母/数字/空格折成半角（ＡＢＣ１２３→ABC123）。
+            中文文档开（字母数字归一有益）；代码（伤全角字面量/grep）与公式
+            （改写 math-italic/上下标）关闭。注意：不用 NFKC——NFKC 会连中文全角
+            标点 `，：；（）` 一起折成 ASCII，与保留全角的 `。、《》` 混用、破坏中文
+            行文一致性（见 _fold_fullwidth_alnum）。这里只折字母数字，保标点。
+        squeeze_whitespace: 是否压缩连续空白（多空格→2、多空行→3）。
+            代码档必须关（缩进敏感：Python/YAML/嵌套块的 ≥3 空格缩进会被压平，
+            既伤可读率也伤 M4 grep 精确匹配）。仅去控制/零宽字符时传 False。
     """
     stats = RuleStats(rule_name="remove_garbled_chars", flag=FLAG_GARBLED)
     original_len = len(md)
 
-    # 1. 删除控制/零宽字符
+    # 1. 删除控制/零宽字符（所有来源都做，无副作用）
     cleaned = _GARBLED_CHAR_RE.sub("", md)
 
-    # 2. Unicode 规范化（NFKC：兼容性分解+组合，处理全角/半角混用）——按来源可关
-    if apply_nfkc:
-        cleaned = unicodedata.normalize("NFKC", cleaned)
+    # 2. 全角字母/数字/空格 → 半角（只折 alnum，保留中文标点）——按来源可关
+    if normalize_fullwidth:
+        cleaned = _fold_fullwidth_alnum(cleaned)
 
-    # 3. 清理连续空白（被删除字符留下的空隙）
-    cleaned = re.sub(r"[ \t]{3,}", "  ", cleaned)  # 连续空格压缩为2个
-    cleaned = re.sub(r"\n{4,}", "\n\n\n", cleaned)  # 连续空行压缩为3个
+    # 3. 清理连续空白（被删除字符留下的空隙）——代码档关闭以保缩进原貌
+    if squeeze_whitespace:
+        cleaned = re.sub(r"[ \t]{3,}", "  ", cleaned)  # 连续空格压缩为2个
+        cleaned = re.sub(r"\n{4,}", "\n\n\n", cleaned)  # 连续空行压缩为3个
 
     stats.removed_chars = original_len - len(cleaned)
-    stats.changed = stats.removed_chars > 0
+    # 按内容是否变化判定，而非仅长度差：全角→半角折叠是等长替换（removed_chars=0），
+    # 若只看长度会漏判 changed、GARBLED 标志不置位。
+    stats.changed = cleaned != md
     return cleaned, stats
 
 
@@ -196,8 +236,9 @@ def normalize_headings(md: str) -> tuple[str, RuleStats]:
     # 2. 标题行后确保空行（标题与紧跟的非标题正文间补空行）
     md = _HEADING_NO_NEWLINE.sub(r"\1\n\n", md)
 
-    # 3. 连续同级标题合并（## A\n## B 中间无内容 → 保留第一个）
-    #    判定：标题后紧跟空行再跟同级或更高级标题，且中间无正文
+    # 3. 相邻标题间空行规整（## A 后紧跟 ## B 时，压掉多余空行为单一空行）。
+    #    注意：两个标题都保留——这里只规整间距，不删除任何标题（删标题会破坏
+    #    chunking 依赖的 H1–H3 结构）。
     md = re.sub(
         r"(\n#{1,3}\s+[^\n]+\n)\s*(\n#{1,3}\s+[^\n]+\n)",
         r"\1\2",
@@ -245,7 +286,9 @@ def remove_duplicate_paragraphs(md: str) -> tuple[str, RuleStats]:
     cleaned: list[str] = []
     for para in paragraphs:
         normalized = para.strip()
-        if len(normalized) >= DUP_PARA_MIN_LEN:
+        # 豁免标题段：跨 section 合法重复的长标题若被删，会破坏 chunking 依赖的
+        # H1–H3 结构（与 remove_header_footer 的 `#` 豁免保持一致）。
+        if len(normalized) >= DUP_PARA_MIN_LEN and not normalized.startswith("#"):
             if normalized in seen:
                 stats.removed_lines += normalized.count("\n") + 1
                 continue  # 跳过重复段落
@@ -293,6 +336,7 @@ __all__ = [
     "FLAG_EMPTY_BLOCK",
     "FLAG_GARBLED",
     "FLAG_HEADER_FOOTER",
+    "HEADER_FOOTER_MAX_LEN",
     "HEADER_FOOTER_MIN_REPEAT",
     "MIN_CONTENT_CHARS",
     "RuleStats",

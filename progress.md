@@ -4,7 +4,7 @@
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
 | 更新日期 | 2026-07-10 |
-| 当前阶段 | **M3 chunking 落地**（六规则 parent-child 手写实现 + 35 单测；小批实跑 10 篇跨四来源、`clean.dedup` 首次真实运行标 151 dup，见 §5.8）。此前 M2 解析完成（1239/1239）+ clean 全量实跑（1239/1239、0 丢弃，§7.3/§7.4）。下一站 M3 续：全量 chunking + embedding 双写 Milvus/ES + 对账 |
+| 当前阶段 | **M3 索引达产**（全量 1239 篇双索引写入完成，三方对账 PG=Milvus=ES=**260,972** 一致；进索引前专业审视修 H1–H4 并全量重切，见 §5.10）。此前 M3 chunking 落地（§5.8/§5.9）+ M2 解析（1239/1239）+ clean 全量（§7.3/§7.4）。下一站 **M4 检索**：混合检索 RRF + rerank + agentic grep + 生成溯源 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -81,7 +81,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | **M0 基座就绪** | W2 | 全栈健康，云 API 与本地 embedding 打通，CI 可用 | ✅ **已完成** | 8 服务全 healthy；GLM-5.2 链路通；TEI 返回 1024 维；ruff+pytest 通过 |
 | M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
-| M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🚧 **chunking 落地** | ✅ chunker 六规则 + 35 单测 + 小批实跑（§5.8）；`clean.dedup` 首跑真实数据。**剩余**：全量 chunking + embedding 双写 Milvus/ES + 对账 job。见 §6 M3 |
+| M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🟢 **双写达成 / 对账单次零差** | ✅ 全量 chunking（319k）+ dedup（20,265 dup）+ 全量 embedding 双写 Milvus/ES + 对账 **PG=Milvus=ES=260,972 一致**（§5.10）。⚠ 「连续 3 天零差异」需 job 化定时跑（单次已过）；p95<300ms 属 M4 混合检索基准（本轮仅冒烟：dense 单查 338ms 冷、BM25 命中相关）。见 §5.10 |
 | M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | ⬜ 未开始 | |
 | M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
@@ -127,7 +127,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | alembic/ | 6 | ✅ 迁移 | env.py + 0001_init_schema（6 表）+ 0002_cleaning + 0003_versioning |
 | tests/ | 19 | ✅ 225 用例全过 | ingest/acl/connector + parse(router/storage/core/runner/fast/headings/native/vlm) + clean(rules/pipeline/dedup) + chunk(tokenizer/splitter/core/runner) |
 | .ci/ | 2 | CI 配置 | ruff.toml + README |
-| index/ | 2 | 🚧 M3 续（双写） | 无（chunk 已就位，待 embedding 双写 Milvus/ES） |
+| index/ | 8 | ✅ **M3 索引完成** | embedder（TEI dense）/ milvus_store / es_store / core（index_one）/ runner / reconcile / cli + README |
 | authz/ | 2 | M5 占位 | 无 |
 | eval/ | 2 | W6+ 占位 | 无 |
 | 根级 | 5 | pyproject.toml / .env.example / .gitignore / README.md / alembic.ini | — |
@@ -260,6 +260,49 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 **⑤ 全量 dedup**：在最终 chunk 上跑，**159,532 text chunk → 11,093 簇、标 21,849 dup（13.7%）**，耗时 **28min23s**。marks 落 `chunks.is_duplicate`，供 M3 索引排除。13.7% 符合 cninfo 年报样板密度（会计政策/免责声明/法规跨 775 报告重复）。**性能观察见 §7.2 A3**——纯 Python datasketch 16 万 chunk 跑 28min/1.6GB，扩容轨（350 万 chunk）须换 C 加速或分片。
 
 **测试**：全套 **230 passed**（此前 225 + 硬化 5），ruff 干净。新增探针 `chunk/_quality.py`（离线自测）、查看器 `chunk/_inspect.py`。
+
+---
+
+## §5.10 M3 索引达产：进索引前审视（H1–H4）+ 全量重切 + 双写对账（2026-07-10）
+
+进 embedding 前不接受文档自陈，实读切分器/core/tokenizer/dedup/ORM + 跑代码核验，发现**四处索引前须修的问题**（H1–H4），逐条落定并实现，据此全量重切，再全量 embedding 双写 Milvus/ES，对账三方一致。
+
+**① 审视发现 + 决策（H1–H4）**：
+
+| # | 发现（实读+跑代码证实） | 决策与实现 |
+|---|---|---|
+| H1 | **可索引单元丢章节标题**：`text_body` 由 body_lines 生成、不含 heading，标题只进 parent 的 `full_text`，而 parent 只回填不 embed → 每个被 embed 的 child/leaf 都丢了最强查询信号（年报「风险因素」「合并资产负债表」）。跑 `split_document` 实证：小 section 叶子、大 section child 均不含节标题 | ✅ **面包屑**：child/leaf/table 文本前缀所属 section 标题（`_breadcrumb`/`_with_breadcrumb`，[splitter.py](kb-system/chunk/splitter.py)）。figure 不索引不加；parent 用 full_text 不重复。ES 真跑命中确认（top hit 带 `### (2)主要控股参股公司情况` 前缀） |
+| H2 | **无 indexable 标记**：§5.9④ 定「查询时算 parent」，索引/对账/M4 检索都要跑反连接子查询 | ✅ **物化 `is_parent` 列**（migration 0004），`chunk_one` 切分时即标（切时就知谁被引为 parent，零子查询）。口径 `NOT is_parent AND NOT is_duplicate AND type!='figure' AND is_current` |
+| H3 | **超大 HTML 表不拆**：`_split_large_table` 只按竖线行拆，MinerU 财报 `<table>` 无竖线行 → 数千 token 作单个劣质 dense 向量 | ✅ **HTML 表按 `<tr>` 分块重复表头**（`_split_large_html_table`），阈值 512 |
+| H4 | **figure 文本近乎同文**：`[图片] (asset: path)`，embed 成噪声簇 | ✅ **figure 留 PG 供回填、不进索引**（索引层过滤 `chunk_type='figure'`） |
+
+**② 全量重切（H1/H3 生效 + H2 标记）**：重置 chunked→parsed，重切 1239 篇 → **319,428 chunk**（较硬化前 318,636 略增，H3 拆表所致），0 失败。is_parent=38,137、figure=1,723 独立、table=157,774、text=159,532。
+
+**③ 重跑 dedup**：159,532 text chunk → 10,939 簇、标 **20,265 dup**（13.7%→12.7%，较前 21,849 略少——面包屑让不同章节下的近重复正确分开，更准）。耗时约 24min（datasketch 纯 Python，扩容轨待优化见 §7.2 A3）。
+
+**④ index 模块（新增 `index/`，镜像 ingest/parse/clean/chunk 分层，Protocol + 内存实现供离线测）**：
+
+| 文件 | 职责 |
+|---|---|
+| `embedder.py` | BGE-M3 via TEI（dense `/embed`）；`FakeEmbedder`（哈希确定性）供离线测 |
+| `milvus_store.py` | Milvus collection（dense HNSW M=16/efC=200 IP + 稳定粗过滤标量 doc_id/tenant_id/classification；**acl_groups 不进 Milvus**）；`InMemoryVectorStore` |
+| `es_store.py` | ES mapping（BM25+ik+acl_groups keyword，含 basic_auth）；`InMemoryFullTextStore` |
+| `core.py` | `index_one`：拉可索引 chunk→读 chunks.jsonl 文本→embed→幂等 delete+rewrite 双写→标 `indexed_at`+`status=indexed`（双写顺序：外部索引先、PG 状态后，失败重跑幂等） |
+| `runner.py`/`reconcile.py`/`cli.py` | 批处理+3% 失败率护栏 / 三方计数对账 / CLI（`--batch/--reconcile/--fake/--sqlite`） |
+
+**⑤ 真跑（连本机 Milvus/ES/TEI，localhost 映射端口）**：
+- 全量 embedding 双写：1239 篇全 `indexed`、0 失败、写入 **260,972** 可索引 chunk（= indexable 口径精确匹配）。分两段跑完（首段跨会话被中断，`index_one` 幂等按 doc commit → `--batch` 直接续跑，验证了可恢复性）。
+- **对账 `PG=Milvus=ES=260,972 consistent=True`**（`--reconcile`）。
+- 检索冒烟：Milvus dense（cos≈0.73）+ ES BM25（命中「子公司主营业务收入及净利润」高度相关）均可查——证实两索引功能正常（非 p95 基准，那是 M4）。
+
+**⑥ 部署约束（据实测修正，非设计缺陷）**：
+- **vanilla TEI 不暴露 BGE-M3 sparse**：`/embed_sparse` 返 424「not an embedding model with SPLADE pooling」。BGE-M3 原生 lexical 需 FlagEmbedding 单独服务。**M3 走 Milvus 纯 dense + ES BM25 提供词法信号，跨引擎 RRF 仍成立**（设计 §5.2）；库内 dense+sparse RRF 待 sparse 服务就位（`index_enable_sparse=False`，记 deploy 待办）。
+- **TEI `max_client_batch_size=32`**：`index_embed_batch` 64→32（v2 §4.3 写 64，贴合部署上限）。
+- 客户端大版本须匹配服务端：`pymilvus>=2.4,<2.5`（Milvus v2.4）、`elasticsearch>=8.14,<9`（ES 8.14），已 pin 进 pyproject。
+
+**测试**：全套 **250 passed**（此前 230 + H1/H2/H3 回归 7 + index 离线 13），ruff 干净。
+
+**遗留（非阻塞）**：① 对账「连续 3 天零差异」须 job 化定时跑（单次已过，Celery beat/cron 待接）；② p95<300ms 属 M4 混合检索基准；③ 库内 sparse 待 FlagEmbedding；④ dedup 扩容轨（§7.2 A3）。
 
 ---
 
@@ -434,8 +477,8 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M3 chunking | `kb-system/` | 12 目录，约 101 文件，M0 基座 + M1 入库 + M2 四路解析 + clean 清洗 + M3 chunk 六规则切分（225 单测）；下一步 embedding 双写索引 |
+| 系统代码 | M3 索引达产 | `kb-system/` | 12 目录，约 113 文件，M0 基座 + M1 入库 + M2 四路解析 + clean 清洗 + M3 chunk 切分 + index 双写（250 单测）；全量索引 260,972 chunk 对账一致；下一步 M4 混合检索 |
 
 ---
 
-*本文档随项目进展持续更新。下次更新节点：M3 全量 chunking + embedding 双索引双写时。*
+*本文档随项目进展持续更新。下次更新节点：M4 混合检索（RRF + rerank + agentic grep + 生成溯源）。*

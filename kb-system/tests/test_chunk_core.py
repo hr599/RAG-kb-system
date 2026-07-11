@@ -169,6 +169,28 @@ def test_dedup_runs_on_real_chunks(db_session: Session) -> None:
     assert len(marked) == r.duplicates_marked
 
 
+def test_is_parent_marked_for_referenced_parents(db_session: Session) -> None:
+    """H2：被 child 指向的 section parent 标 is_parent=True；child/leaf 为 False。
+
+    索引口径 indexable = NOT is_parent AND ...，故此标记须与 parent_chunk_id 自洽。
+    """
+    st = InMemoryParsedStorage()
+    doc = _make_parsed_doc(db_session, st, _MD)
+    chunk_one(session=db_session, storage=st, doc_id=doc.doc_id)
+    db_session.commit()
+
+    rows = list(db_session.scalars(select(Chunk).where(Chunk.doc_id == doc.doc_id)))
+    referenced = {c.parent_chunk_id for c in rows if c.parent_chunk_id is not None}
+    assert referenced, "样例应至少有一个大 section 产生 parent"
+    for c in rows:
+        # is_parent 当且仅当被某 child 指向
+        assert c.is_parent == (c.chunk_id in referenced)
+    # child 一定不是 parent
+    for c in rows:
+        if c.parent_chunk_id is not None:
+            assert not c.is_parent
+
+
 @pytest.mark.parametrize("source,ext", [("github", "py"), ("github", "txt")])
 def test_code_and_text_sources(db_session: Session, source: str, ext: str) -> None:
     """代码/纯文本来源均能切分并落库。"""

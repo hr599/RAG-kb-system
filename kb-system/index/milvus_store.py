@@ -1,0 +1,179 @@
+"""向量索引（Milvus，dense + sparse 混合）。
+
+设计 §5.1 / v2 §4.1：
+    - dense：FLOAT_VECTOR(1024)，HNSW（M=16, efConstruction=200），metric=IP（BGE-M3 归一后内积≈cos）
+    - sparse：SPARSE_FLOAT_VECTOR，SPARSE_INVERTED_INDEX，metric=IP
+    - 标量粗过滤字段：doc_id / tenant_id / classification（**稳定**字段）
+    - **易变 acl_groups 不进 Milvus**——改标量=整行重插，权限变更灾难（红线2 撤销<5s）。
+      细粒度 ACL 过滤在 ES 侧（§6.1 三层 ACL 第 2 层），Milvus 只做稳定粗过滤。
+
+抽象 VectorStore Protocol：生产 MilvusVectorStore，单测 InMemoryVectorStore（零依赖）。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Protocol
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class VectorRow:
+    """写入 Milvus 的一行（一个可索引 chunk）。"""
+
+    chunk_id: str
+    dense: list[float]
+    sparse: dict[int, float]
+    doc_id: str
+    tenant_id: str
+    classification: int
+
+
+class VectorStore(Protocol):
+    def ensure_collection(self) -> None: ...
+    def upsert(self, rows: list[VectorRow]) -> None: ...
+    def delete_by_doc(self, doc_id: str) -> None: ...
+    def count(self) -> int: ...
+
+
+class MilvusVectorStore:
+    """生产向量库（pymilvus）。dense+sparse 双向量字段 + 稳定粗过滤标量。"""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        collection: str = "kb_chunks",
+        dim: int = 1024,
+        enable_sparse: bool = True,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._name = collection
+        self._dim = dim
+        self._sparse = enable_sparse
+        self._collection = None
+
+    @classmethod
+    def from_settings(cls, settings) -> MilvusVectorStore:  # type: ignore[no-untyped-def]
+        return cls(
+            settings.milvus_host,
+            settings.milvus_port,
+            collection=settings.milvus_collection,
+            dim=settings.embed_dim,
+            enable_sparse=settings.index_enable_sparse,
+        )
+
+    def _connect(self) -> None:
+        from pymilvus import connections
+
+        if not connections.has_connection("default"):
+            connections.connect("default", host=self._host, port=str(self._port))
+
+    def ensure_collection(self) -> None:
+        from pymilvus import (
+            Collection,
+            CollectionSchema,
+            DataType,
+            FieldSchema,
+            utility,
+        )
+
+        self._connect()
+        if utility.has_collection(self._name):
+            self._collection = Collection(self._name)
+            self._collection.load()
+            return
+
+        fields = [
+            FieldSchema("chunk_id", DataType.VARCHAR, max_length=64, is_primary=True),
+            FieldSchema("dense", DataType.FLOAT_VECTOR, dim=self._dim),
+            FieldSchema("doc_id", DataType.VARCHAR, max_length=64),
+            FieldSchema("tenant_id", DataType.VARCHAR, max_length=64),
+            FieldSchema("classification", DataType.INT16),
+        ]
+        if self._sparse:
+            fields.insert(2, FieldSchema("sparse", DataType.SPARSE_FLOAT_VECTOR))
+        schema = CollectionSchema(fields, description="kb chunks: dense+sparse hybrid")
+        coll = Collection(self._name, schema)
+        coll.create_index(
+            "dense",
+            {
+                "index_type": "HNSW",
+                "metric_type": "IP",
+                "params": {"M": 16, "efConstruction": 200},
+            },
+        )
+        if self._sparse:
+            coll.create_index(
+                "sparse",
+                {"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP"},
+            )
+        coll.load()
+        self._collection = coll
+        logger.info(
+            "Milvus collection %s 已创建（dim=%d sparse=%s）", self._name, self._dim, self._sparse
+        )
+
+    def upsert(self, rows: list[VectorRow]) -> None:
+        if not rows:
+            return
+        if self._collection is None:
+            self.ensure_collection()
+        assert self._collection is not None
+        data = [
+            {
+                "chunk_id": r.chunk_id,
+                "dense": r.dense,
+                "doc_id": r.doc_id,
+                "tenant_id": r.tenant_id,
+                "classification": r.classification,
+                **({"sparse": r.sparse} if self._sparse else {}),
+            }
+            for r in rows
+        ]
+        self._collection.upsert(data)
+
+    def delete_by_doc(self, doc_id: str) -> None:
+        if self._collection is None:
+            self.ensure_collection()
+        assert self._collection is not None
+        self._collection.delete(f'doc_id == "{doc_id}"')
+
+    def count(self) -> int:
+        if self._collection is None:
+            self.ensure_collection()
+        assert self._collection is not None
+        self._collection.flush()
+        return self._collection.num_entities
+
+    def flush(self) -> None:
+        if self._collection is not None:
+            self._collection.flush()
+
+
+class InMemoryVectorStore:
+    """单测向量库：dict 存储，验证 upsert/delete/count 语义，不验向量检索质量。"""
+
+    def __init__(self) -> None:
+        self._rows: dict[str, VectorRow] = {}
+        self.ensured = False
+
+    def ensure_collection(self) -> None:
+        self.ensured = True
+
+    def upsert(self, rows: list[VectorRow]) -> None:
+        for r in rows:
+            self._rows[r.chunk_id] = r
+
+    def delete_by_doc(self, doc_id: str) -> None:
+        self._rows = {k: v for k, v in self._rows.items() if v.doc_id != doc_id}
+
+    def count(self) -> int:
+        return len(self._rows)
+
+
+__all__ = ["InMemoryVectorStore", "MilvusVectorStore", "VectorRow", "VectorStore"]

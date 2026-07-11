@@ -2,11 +2,33 @@
 
 > v2 §4 · 设计文档第 5 章 · 里程碑 **M3**（W3–W6）
 
-消费 parse 产出的 chunk，构建双索引并保证一致性。
+消费 chunk 产出的可索引 chunk，构建双索引并保证一致性。
 
-## M0 现状
+## M3 现状（2026-07-10）
 
-占位，无业务代码。
+业务代码落地（镜像 ingest/parse/clean/chunk 分层）：
+
+| 文件 | 职责 |
+|---|---|
+| `embedder.py` | BGE-M3 via TEI（dense `/embed` + sparse `/embed_sparse`）；`FakeEmbedder` 供离线测 |
+| `milvus_store.py` | Milvus collection（dense HNSW + sparse 倒排 + 稳定粗过滤标量）；`InMemoryVectorStore` |
+| `es_store.py` | ES mapping（BM25+ik+acl_groups）+ bulk 写；`InMemoryFullTextStore` |
+| `core.py` | `index_one`：拉可索引 chunk → embed → 幂等重建双写 → `status=indexed` |
+| `runner.py` | 批处理编排 + 失败率护栏（3%） |
+| `reconcile.py` | 三方计数对账（PG vs Milvus vs ES） |
+| `cli.py` | `--doc-id/--batch/--source/--reconcile/--fake/--sqlite` |
+
+**可索引口径**（progress §7.5 H2/H4）：`NOT is_parent AND NOT is_duplicate AND
+chunk_type != 'figure' AND doc.is_current`。parent 只回填、figure 噪声、dup 冗余，均不索引。
+
+**索引单元文本**含 H1 面包屑标题前缀（progress §7.5 H1），embed 单元携带章节语义。
+
+CLI（真跑需 Milvus/ES/TEI 就位；`--fake` 走内存索引离线冒烟）：
+```
+python -m index.cli --batch --limit 2000      # 全量索引
+python -m index.cli --reconcile               # 对账
+python -m index.cli --batch --source github --fake --sqlite t.db  # 离线冒烟
+```
 
 ## 后续阶段交付物（v2 §4）
 

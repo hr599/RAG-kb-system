@@ -140,6 +140,12 @@ class Chunk(Base):
     is_duplicate: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # 仅回填 parent（被某 child 的 parent_chunk_id 指向的 section parent），不进索引。
+    # 切分时即知（chunk_one 标），避免索引/对账每次跑反连接子查询（progress §7.5 H2）。
+    # 索引口径：indexable = NOT is_parent AND NOT is_duplicate AND chunk_type!='figure'。
+    is_parent: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     document: Mapped[Document] = relationship(back_populates="chunks")
 

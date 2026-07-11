@@ -110,6 +110,10 @@ def chunk_one(
     chunk_ids: dict[int, UUID] = {s.seq: uuid4() for s in specs}
     base_key = parsed_object_key(doc_id, "chunks.jsonl")
 
+    # H2：被任一 child 指为 parent 的 seq 集合——这些是"仅回填 parent"，不进索引。
+    # 切分时即知，直接标 is_parent，避免索引/对账跑反连接子查询（progress §7.5 H2）。
+    parent_seqs: set[int] = {s.parent_seq for s in specs if s.parent_seq is not None}
+
     records: list[dict] = []
     for s in specs:
         parent_chunk_id = chunk_ids[s.parent_seq] if s.parent_seq is not None else None
@@ -122,6 +126,7 @@ def chunk_one(
                 token_count=s.token_count,
                 chunk_type=s.chunk_type,
                 md_uri=f"{base_key}#{s.seq}",
+                is_parent=s.seq in parent_seqs,
             )
         )
         records.append(

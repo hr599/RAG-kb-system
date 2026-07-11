@@ -85,6 +85,25 @@ _PIPE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}.*$")
 _IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<path>[^)]*)\)")
 # H1–H3 标题行
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+# HTML 表行（<tr>...</tr>），H3 超大 HTML 表按行分块用
+_HTML_TR_RE = re.compile(r"<tr\b.*?</tr>", re.IGNORECASE | re.DOTALL)
+
+
+def _breadcrumb(heading: str | None) -> str:
+    """从 section 标题行派生面包屑前缀（去 # 标记）；无标题返回空串。
+
+    H1（§7.5 审视）：section 标题不进 body_lines，若不显式前缀到 child/leaf/table，
+    实际被 embed 的单元就丢了最强查询信号（如「风险因素」「合并资产负债表」）。
+    仅取直接 section 标题；祖先链 H1>H2>H3 记为后续增强。
+    """
+    if not heading:
+        return ""
+    return heading.lstrip("#").strip()
+
+
+def _with_breadcrumb(crumb: str, text: str) -> str:
+    """把面包屑标题前缀到 chunk 文本（crumb 为空则原样返回）。"""
+    return f"{crumb}\n{text}" if crumb else text
 
 
 @dataclass
@@ -386,10 +405,42 @@ def _truncate_tokens(text: str, max_tokens: int) -> str:
 
 
 # ── 内部：表格超大按行分块（规则3 后半）──────────────────────────────
+def _split_large_html_table(table_text: str, size: int) -> list[str]:
+    """H3：超大 HTML 表按 <tr> 分块，每块重复首行（表头）。
+
+    MinerU 财报 HTML 表可达数千 token——作单个 dense 向量是劣质检索单元。首个 <tr>
+    视为表头行，随后数据行按 size 攒块、每块用 `<table>{表头}{数据行}</table>` 包裹。
+    无法解析出 ≥3 行则整块返回（不误拆）。
+    """
+    rows = _HTML_TR_RE.findall(table_text)
+    if len(rows) < 3:
+        return [table_text]
+    header = rows[0]
+    header_tokens = estimate_tokens(header)
+    wrap = lambda body_rows: f"<table>{header}{''.join(body_rows)}</table>"  # noqa: E731
+    out: list[str] = []
+    cur: list[str] = []
+    cur_tokens = header_tokens
+    for row in rows[1:]:
+        rtok = estimate_tokens(row)
+        if cur and cur_tokens + rtok > size:
+            out.append(wrap(cur))
+            cur = []
+            cur_tokens = header_tokens
+        cur.append(row)
+        cur_tokens += rtok
+    if cur:
+        out.append(wrap(cur))
+    return out
+
+
 def _split_large_table(table_text: str, size: int) -> list[str]:
-    """超大竖线表按行分块，每块重复表头（前 2 行：表头 + --- 分隔）。非竖线表整块返回。"""
+    """超大表按行分块，每块重复表头。竖线表按 | 行、HTML 表按 <tr>；非标准表整块返回。"""
     if estimate_tokens(table_text) <= size:
         return [table_text]
+    # H3：HTML 表走 <tr> 分块
+    if "<table" in table_text.lower():
+        return _split_large_html_table(table_text, size)
     lines = table_text.splitlines()
     pipe_rows = [ln for ln in lines if _PIPE_ROW_RE.match(ln)]
     if len(pipe_rows) < 3:
@@ -501,6 +552,9 @@ def split_document(
         children_texts = (
             _recursive_split(text_body, size, overlap, _RECURSIVE_SEPARATORS) if text_body else []
         )
+        # H1：面包屑标题——前缀到实际被 embed 的单元（child/leaf/table），figure 不索引不加，
+        # parent 用 full_text（本就含标题）不重复加。
+        crumb = _breadcrumb(section.heading)
 
         has_media = any(b.kind in ("table", "figure") for b in blocks)
         multi_child = len(children_texts) > 1
@@ -510,19 +564,22 @@ def split_document(
             parent_seq = emit(
                 _truncate_tokens(section.full_text, cfg.parent_max_tokens), "text", None
             )
-            # 规则2：正文 child
+            # 规则2：正文 child（前缀面包屑标题）
             for ct in children_texts:
-                emit(ct, "text", parent_seq)
+                emit(_with_breadcrumb(crumb, ct), "text", parent_seq)
             # 规则3/4：表格 / 图片（按 body 出现顺序）
             for b in blocks:
                 if b.kind == "table":
                     for piece in _split_large_table(b.text, cfg.table_max_tokens):
-                        emit(piece, "table", parent_seq)
+                        emit(_with_breadcrumb(crumb, piece), "table", parent_seq)
                 elif b.kind == "figure":
                     emit(b.text, "figure", parent_seq)
         else:
             # 小 section（正文 ≤1 child、无表图）：parent 即叶子，不再造重复 child
-            leaf_text = children_texts[0] if children_texts else section.full_text
+            if children_texts:
+                leaf_text = _with_breadcrumb(crumb, children_texts[0])
+            else:
+                leaf_text = section.full_text  # 仅标题无正文：full_text 已含标题，不重复前缀
             emit(leaf_text, "text", None)
 
     return specs

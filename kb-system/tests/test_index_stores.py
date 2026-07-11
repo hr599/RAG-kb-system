@@ -1,0 +1,77 @@
+"""index 存储层 + embedder 单测（内存实现 + 纯函数，零外部依赖）。"""
+
+from __future__ import annotations
+
+from index.embedder import Embedding, FakeEmbedder
+from index.es_store import EsChunk, InMemoryFullTextStore, build_mapping
+from index.milvus_store import InMemoryVectorStore, VectorRow
+
+
+def test_fake_embedder_deterministic_and_dims() -> None:
+    emb = FakeEmbedder(dim=128, enable_sparse=True)
+    a1, a2, b = emb.embed(["同一文本", "同一文本", "不同文本"])
+    assert len(a1.dense) == 128
+    assert a1.dense == a2.dense  # 确定性
+    assert a1.dense != b.dense
+    assert a1.sparse and isinstance(next(iter(a1.sparse)), int)
+
+
+def test_fake_embedder_sparse_disabled() -> None:
+    emb = FakeEmbedder(dim=32, enable_sparse=False)
+    (e,) = emb.embed(["x"])
+    assert e.sparse == {}
+    assert len(e.dense) == 32
+
+
+def test_embedder_empty_input() -> None:
+    assert FakeEmbedder().embed([]) == []
+
+
+def test_embedding_dataclass_default_sparse() -> None:
+    e = Embedding(dense=[0.1, 0.2])
+    assert e.sparse == {}
+
+
+def test_inmemory_vector_store_upsert_delete_count() -> None:
+    vs = InMemoryVectorStore()
+    vs.ensure_collection()
+    assert vs.ensured
+    vs.upsert(
+        [
+            VectorRow("c1", [0.1], {1: 0.5}, "d1", "default", 0),
+            VectorRow("c2", [0.2], {2: 0.5}, "d1", "default", 0),
+            VectorRow("c3", [0.3], {3: 0.5}, "d2", "default", 2),
+        ]
+    )
+    assert vs.count() == 3
+    # upsert 同 id 覆盖不新增
+    vs.upsert([VectorRow("c1", [0.9], {}, "d1", "default", 0)])
+    assert vs.count() == 3
+    # 按 doc 删除
+    vs.delete_by_doc("d1")
+    assert vs.count() == 1
+
+
+def test_inmemory_fulltext_store_upsert_delete_count() -> None:
+    fts = InMemoryFullTextStore()
+    fts.ensure_index()
+    assert fts.ensured
+    fts.bulk_index(
+        [
+            EsChunk("c1", "d1", "文本一", "cninfo", "text", 0, "default", ["g1"]),
+            EsChunk("c2", "d1", "文本二", "cninfo", "text", 0, "default", ["g1"]),
+        ]
+    )
+    assert fts.count() == 2
+    fts.delete_by_doc("d1")
+    assert fts.count() == 0
+
+
+def test_build_mapping_ik_and_fallback() -> None:
+    ik = build_mapping(use_ik=True)
+    props = ik["mappings"]["properties"]
+    assert props["text"]["analyzer"] == "ik_max_word"
+    assert props["acl_groups"]["type"] == "keyword"
+    assert props["doc_id"]["type"] == "keyword"
+    std = build_mapping(use_ik=False)
+    assert std["mappings"]["properties"]["text"]["analyzer"] == "standard"

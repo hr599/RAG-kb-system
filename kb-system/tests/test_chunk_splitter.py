@@ -188,3 +188,63 @@ def test_two_row_table_still_table() -> None:
     tables = _by_type(specs, "table")
     assert len(tables) == 1
     assert "| a | 1 |" in tables[0].text and "| b | 2 |" in tables[0].text
+
+
+# ── H1：面包屑标题前缀到可索引单元（progress §7.5 H1）────────────────────
+def test_breadcrumb_prefixed_to_small_section_leaf() -> None:
+    """小 section 叶子块（被 embed 的单元）带上其 section 标题。"""
+    md = "## 第二节 公司治理结构\n\n本公司设立董事会，下设审计委员会。"
+    specs = split_document(md, source="cninfo", ext="pdf")
+    assert len(specs) == 1
+    assert specs[0].text.startswith("第二节 公司治理结构")
+    assert "本公司设立董事会" in specs[0].text
+
+
+def test_breadcrumb_prefixed_to_children() -> None:
+    """大 section 的每个 child（被 embed 的单元）都带 section 标题。"""
+    body = "市场风险与信用风险需持续管理。" * 60
+    md = f"## 第三节 风险因素\n\n{body}"
+    cfg = ChunkConfig(child_target_tokens=200)
+    specs = split_document(md, source="cninfo", ext="pdf", cfg=cfg)
+    children = [s for s in specs if s.parent_seq is not None]
+    assert children
+    assert all(c.text.startswith("第三节 风险因素") for c in children)
+
+
+def test_breadcrumb_prefixed_to_table() -> None:
+    """table chunk 带上 section 标题（检索信号）。"""
+    md = "## 合并资产负债表\n\n| 项 | 值 |\n| --- | --- |\n| a | 1 |\n| b | 2 |"
+    specs = split_document(md, source="cninfo", ext="pdf")
+    tables = _by_type(specs, "table")
+    assert len(tables) == 1
+    assert tables[0].text.startswith("合并资产负债表")
+
+
+def test_no_heading_no_breadcrumb() -> None:
+    """无标题 section 不加面包屑（不产生空前缀行）。"""
+    md = "纯文本没有任何标题。" * 100
+    specs = split_document(md, source="github", ext="txt")
+    assert all(not s.text.startswith("\n") for s in specs)
+
+
+# ── H3：超大 HTML 表按 <tr> 分块重复表头（progress §7.5 H3）──────────────
+def test_large_html_table_split_by_rows_repeats_header() -> None:
+    """超大 HTML 表按 <tr> 分块，每块重复首行表头。"""
+    header = "<tr><td>科目</td><td>金额</td></tr>"
+    rows = "".join(f"<tr><td>科目{i}</td><td>{i * 1000}</td></tr>" for i in range(200))
+    md = f"## 大表\n\n<table>{header}{rows}</table>"
+    cfg = ChunkConfig(table_max_tokens=100)
+    specs = split_document(md, source="cninfo", ext="pdf", cfg=cfg)
+    tables = _by_type(specs, "table")
+    assert len(tables) >= 2, f"超大 HTML 表未被拆分：{len(tables)} 块"
+    for t in tables:
+        assert "<td>科目</td><td>金额</td>" in t.text  # 每块都含表头
+        assert t.text.strip().startswith("大表")  # 面包屑仍在
+
+
+def test_small_html_table_not_split() -> None:
+    """小 HTML 表整块保留（不误拆）。"""
+    md = "## 表\n\n<table><tr><td>a</td><td>1</td></tr><tr><td>b</td><td>2</td></tr></table>"
+    specs = split_document(md, source="cninfo", ext="pdf")
+    tables = _by_type(specs, "table")
+    assert len(tables) == 1

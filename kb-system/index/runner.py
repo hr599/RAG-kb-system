@@ -1,0 +1,109 @@
+"""批处理索引编排（镜像 chunk/runner.py）。
+
+逐文档调 index_one，聚合计数。失败率超阈值暂停（与 parse/chunk 同护栏）——索引失败
+多为 embedding 服务/索引库故障，早停避免半量写坏。
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+
+from index.core import index_one
+from index.embedder import Embedder
+from index.es_store import FullTextStore
+from index.milvus_store import VectorStore
+from parse.storage import ParsedStorage
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class IndexBatchStats:
+    total: int = 0
+    indexed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    failure_rate: float = 0.0
+    paused: bool = False
+    total_indexed_chunks: int = 0
+    failed_doc_ids: list[UUID] = field(default_factory=list)
+
+
+def run_index_batch(
+    *,
+    session: Session,
+    storage: ParsedStorage,
+    embedder: Embedder,
+    vector_store: VectorStore,
+    fulltext_store: FullTextStore,
+    doc_ids: list[UUID],
+    max_failure_rate: float = 0.03,
+    commit_each: bool = True,
+) -> IndexBatchStats:
+    """批量索引。失败率 = failed / (indexed + failed)，跳过不计入分母；≥10 后才检查阈值。"""
+    stats = IndexBatchStats(total=len(doc_ids))
+
+    # 确保索引结构就位（幂等）
+    vector_store.ensure_collection()
+    fulltext_store.ensure_index()
+
+    for doc_id in doc_ids:
+        try:
+            r = index_one(
+                session=session,
+                storage=storage,
+                embedder=embedder,
+                vector_store=vector_store,
+                fulltext_store=fulltext_store,
+                doc_id=doc_id,
+            )
+        except Exception:  # noqa: BLE001 - 单文档异常不炸整批
+            logger.exception("run_index_batch: doc_id=%s 索引异常", doc_id)
+            stats.failed += 1
+            stats.failed_doc_ids.append(doc_id)
+            if commit_each:
+                session.rollback()
+            continue
+
+        if r.skipped:
+            stats.skipped += 1
+        elif r.indexed:
+            stats.indexed += 1
+            stats.total_indexed_chunks += r.n_indexed
+
+        if commit_each:
+            session.commit()
+
+        processed = stats.indexed + stats.failed
+        if processed >= 10:
+            stats.failure_rate = stats.failed / processed if processed else 0.0
+            if stats.failure_rate > max_failure_rate:
+                stats.paused = True
+                logger.warning(
+                    "批处理暂停：索引失败率 %.1f%% 超阈值 %.1f%%（%d/%d 失败）",
+                    stats.failure_rate * 100,
+                    max_failure_rate * 100,
+                    stats.failed,
+                    processed,
+                )
+                break
+
+    processed = stats.indexed + stats.failed
+    stats.failure_rate = stats.failed / processed if processed else 0.0
+    logger.info(
+        "索引批处理完成: total=%d indexed=%d skipped=%d failed=%d chunks=%d paused=%s",
+        stats.total,
+        stats.indexed,
+        stats.skipped,
+        stats.failed,
+        stats.total_indexed_chunks,
+        stats.paused,
+    )
+    return stats
+
+
+__all__ = ["IndexBatchStats", "run_index_batch"]

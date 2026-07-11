@@ -53,6 +53,9 @@ class Settings(BaseSettings):
 
     # ── Elasticsearch / Milvus / TEI（M3+ 使用，M1 声明不连接）───────
     elasticsearch_url: str = "http://elasticsearch:9200"
+    # ES 基础认证（compose 用 ELASTIC_PASSWORD；空用户名=不带认证，兼容无鉴权集群）
+    elasticsearch_user: str = "elastic"
+    elasticsearch_password: str = "change-me"
     milvus_host: str = "milvus"
     milvus_port: int = 19530
     tei_embed_url: str = "http://tei-embed:80"
@@ -95,6 +98,24 @@ class Settings(BaseSettings):
     chunk_table_max_tokens: int = 512
     # 硬化：token 数 < 此值的 section 合并进相邻 section（治过度分段，见 progress §5.9）
     chunk_min_section_tokens: int = 200
+
+    # ── 索引（M3，设计文档 §5.1 / v2 §4）──────────────────────────
+    # Milvus collection 名（dense+sparse 混合）
+    milvus_collection: str = "kb_chunks"
+    # BGE-M3 dense 维度
+    embed_dim: int = 1024
+    # TEI embedding 批大小。v2 §4.3 定 64，但部署的 TEI max_client_batch_size=32
+    # （超限 422 Unprocessable Entity），故取 32 贴合部署上限。
+    index_embed_batch: int = 32
+    # 是否写 sparse 向量（BGE-M3 双输出）。默认 False：vanilla TEI serving BGE-M3 不暴露
+    # SPLADE sparse（/embed_sparse 返回 424 "not an embedding model with SPLADE pooling"），
+    # BGE-M3 原生 lexical 需 FlagEmbedding 单独服务（记为 deploy 待办）。M3 走 Milvus 纯 dense
+    # + ES BM25 提供词法信号，跨引擎 RRF 仍成立（§5.2）；库内 dense+sparse RRF 待 sparse 服务就位。
+    index_enable_sparse: bool = False
+    # ES 索引名（BM25 + ik + acl_groups）
+    es_index: str = "kb_chunks"
+    # 索引批处理失败率阈值（对齐 parse/chunk 护栏）
+    index_max_failure_rate: float = 0.03
 
     def sqlite_memory_url(self) -> str:
         """单测用：返回 sqlite 内存库连接串（PG 专有类型会方言回退）。"""

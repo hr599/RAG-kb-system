@@ -16,9 +16,10 @@ from ingest.acl_seed import (
     group_for_source,
     seed_acls,
     seed_users,
+    sync_acl_groups,
 )
 from ingest.core import ingest_one
-from ingest.models import DocAcl, UserGroup
+from ingest.models import DocAcl, Document, UserGroup
 
 
 def test_group_for_source_mapping() -> None:
@@ -191,3 +192,61 @@ def test_seed_acls_reproducible_across_runs(db_session, mem_storage) -> None:  #
     dist2 = dict(stats2.docs_classified)
 
     assert dist1 == dist2
+
+
+def test_seed_acls_syncs_acl_groups(db_session, mem_storage) -> None:  # type: ignore[no-untyped-def]
+    """B1：seed_acls 把 doc_acl 回填到 documents.acl_groups（ES 读的去规范化字段）。"""
+    for source in ["cninfo", "arxiv", "github"]:
+        ingest_one(
+            session=db_session,
+            storage=mem_storage,
+            content=source.encode(),
+            source=source,
+            ext="pdf",
+        )
+    db_session.commit()
+
+    stats = seed_acls(db_session, seed=42)
+    assert stats.acl_groups_synced == 3  # 3 篇均被回填
+
+    docs = db_session.scalars(select(Document)).all()
+    for doc in docs:
+        # 去规范化数组 == doc_acl 里该 doc 的组集合
+        assert doc.acl_groups == [group_for_source(doc.source)]
+
+
+def test_sync_acl_groups_backfills_preexisting_empty(db_session, mem_storage) -> None:  # type: ignore[no-untyped-def]
+    """B1 现场复现：doc_acl 已有行但 acl_groups 空（旧 acl_seed 遗留）→ 独立回填补齐。"""
+    ingest_one(session=db_session, storage=mem_storage, content=b"x", source="cninfo", ext="pdf")
+    db_session.commit()
+    doc = db_session.scalar(select(Document))
+    # 模拟旧状态：doc_acl 已写、acl_groups 仍为空
+    db_session.add(DocAcl(doc_id=doc.doc_id, group_id="grp_finance", perm=1))
+    doc.acl_groups = []
+    db_session.commit()
+
+    updated = sync_acl_groups(db_session)
+    db_session.commit()
+    assert updated == 1
+    assert db_session.get(Document, doc.doc_id).acl_groups == ["grp_finance"]
+
+    # 幂等：再跑无变更
+    assert sync_acl_groups(db_session) == 0
+
+
+def test_sync_acl_groups_multi_group_sorted(db_session, mem_storage) -> None:  # type: ignore[no-untyped-def]
+    """多组 doc_acl 聚合为去重排序数组（撤销/多组场景）。"""
+    ingest_one(session=db_session, storage=mem_storage, content=b"m", source="cninfo", ext="pdf")
+    db_session.commit()
+    doc = db_session.scalar(select(Document))
+    db_session.add_all(
+        [
+            DocAcl(doc_id=doc.doc_id, group_id="grp_z", perm=1),
+            DocAcl(doc_id=doc.doc_id, group_id="grp_a", perm=1),
+        ]
+    )
+    db_session.commit()
+
+    sync_acl_groups(db_session, doc_ids=[doc.doc_id])
+    db_session.commit()
+    assert db_session.get(Document, doc.doc_id).acl_groups == ["grp_a", "grp_z"]

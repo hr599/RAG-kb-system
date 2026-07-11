@@ -61,6 +61,7 @@ class FullTextStore(Protocol):
     def ensure_index(self) -> None: ...
     def bulk_index(self, docs: list[EsChunk]) -> None: ...
     def delete_by_doc(self, doc_id: str) -> None: ...
+    def update_acl_by_doc(self, doc_id: str, acl_groups: list[str]) -> None: ...
     def count(self) -> int: ...
 
 
@@ -133,6 +134,25 @@ class ElasticFullTextStore:
         ]
         bulk(self._c(), actions)
 
+    def update_acl_by_doc(self, doc_id: str, acl_groups: list[str]) -> None:
+        """就地更新该 doc 所有 chunk 的 acl_groups——不重 embed、不动 Milvus。
+
+        acl_groups 是易变字段（progress B1/§6.1 三层 ACL 第 2 层）：赋权同步、权限撤销
+        （M5 <5s，红线2）都靠更新此字段，用 update_by_query 脚本改 _source.acl_groups，
+        避免为一个 ACL 字段变更重跑 embedding。
+        """
+        self._c().update_by_query(
+            index=self._index,
+            query={"term": {"doc_id": doc_id}},
+            script={
+                "source": "ctx._source.acl_groups = params.groups",
+                "lang": "painless",
+                "params": {"groups": list(acl_groups)},
+            },
+            conflicts="proceed",
+            refresh=True,
+        )
+
     def delete_by_doc(self, doc_id: str) -> None:
         self._c().delete_by_query(
             index=self._index,
@@ -160,6 +180,11 @@ class InMemoryFullTextStore:
     def bulk_index(self, docs: list[EsChunk]) -> None:
         for d in docs:
             self._docs[d.chunk_id] = d
+
+    def update_acl_by_doc(self, doc_id: str, acl_groups: list[str]) -> None:
+        for d in self._docs.values():
+            if d.doc_id == doc_id:
+                d.acl_groups = list(acl_groups)
 
     def delete_by_doc(self, doc_id: str) -> None:
         self._docs = {k: v for k, v in self._docs.items() if v.doc_id != doc_id}

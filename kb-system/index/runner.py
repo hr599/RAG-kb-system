@@ -12,7 +12,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from index.core import index_one
+from index.core import index_one, refresh_acl_one
 from index.embedder import Embedder
 from index.es_store import FullTextStore
 from index.milvus_store import VectorStore
@@ -106,4 +106,30 @@ def run_index_batch(
     return stats
 
 
-__all__ = ["IndexBatchStats", "run_index_batch"]
+def run_acl_refresh(
+    *,
+    session: Session,
+    fulltext_store: FullTextStore,
+    doc_ids: list[UUID],
+    commit_each: bool = False,
+) -> int:
+    """批量把 doc.acl_groups 同步到 ES（ACL-only，不重 embed）。返回刷新的文档数。
+
+    progress B1：ES 侧 acl_groups 曾全空（acl_seed 只写 doc_acl）；本路径把已索引文档的
+    组权限刷进 ES，供 M4/M5 细粒度 ACL 过滤。纯 ES 更新，Milvus/PG 状态不变。
+    """
+    fulltext_store.ensure_index()
+    refreshed = 0
+    for doc_id in doc_ids:
+        try:
+            if refresh_acl_one(session=session, fulltext_store=fulltext_store, doc_id=doc_id):
+                refreshed += 1
+        except Exception:  # noqa: BLE001 - 单文档异常不炸整批
+            logger.exception("run_acl_refresh: doc_id=%s ACL 刷新异常", doc_id)
+        if commit_each:
+            session.commit()
+    logger.info("ACL 刷新完成: refreshed=%d / total=%d", refreshed, len(doc_ids))
+    return refreshed
+
+
+__all__ = ["IndexBatchStats", "run_acl_refresh", "run_index_batch"]

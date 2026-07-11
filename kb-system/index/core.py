@@ -169,4 +169,44 @@ def get_chunked_doc_ids(
     return list(session.scalars(stmt))
 
 
-__all__ = ["IndexResult", "get_chunked_doc_ids", "index_one"]
+def get_indexed_doc_ids(
+    session: Session, source: str | None = None, limit: int | None = None
+) -> list[UUID]:
+    """查已索引文档（status=indexed AND is_current），供 ACL 刷新用。"""
+    stmt = select(Document.doc_id).where(
+        Document.status == "indexed",
+        Document.is_current == True,  # noqa: E712
+    )
+    if source:
+        stmt = stmt.where(Document.source == source)
+    if limit:
+        stmt = stmt.limit(limit)
+    return list(session.scalars(stmt))
+
+
+def refresh_acl_one(
+    *,
+    session: Session,
+    fulltext_store: FullTextStore,
+    doc_id: UUID,
+) -> bool:
+    """把 doc.acl_groups 同步到 ES（不重 embed、不动 Milvus）。
+
+    progress B1：acl_groups 是易变字段，赋权同步 / 权限撤销（M5 <5s）只需更新 ES 此字段。
+    Milvus 不存 acl_groups（易变字段不进向量库，红线2），故无需触碰。
+    返回是否执行了刷新（doc 存在且 is_current）。
+    """
+    doc = session.get(Document, doc_id)
+    if doc is None or not doc.is_current:
+        return False
+    fulltext_store.update_acl_by_doc(str(doc_id), list(doc.acl_groups or []))
+    return True
+
+
+__all__ = [
+    "IndexResult",
+    "get_chunked_doc_ids",
+    "get_indexed_doc_ids",
+    "index_one",
+    "refresh_acl_one",
+]

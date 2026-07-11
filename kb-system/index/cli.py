@@ -31,9 +31,9 @@ from uuid import UUID
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from index.core import get_chunked_doc_ids
+from index.core import get_chunked_doc_ids, get_indexed_doc_ids
 from index.reconcile import reconcile
-from index.runner import run_index_batch
+from index.runner import run_acl_refresh, run_index_batch
 from ingest.config import get_settings
 from ingest.models import Base
 
@@ -85,6 +85,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=2000, help="批量最多处理数（默认 2000）")
     parser.add_argument("--reconcile", action="store_true", help="双索引对账（PG vs Milvus vs ES）")
     parser.add_argument(
+        "--refresh-acl",
+        action="store_true",
+        help="把 doc.acl_groups 刷进 ES（ACL-only，不重 embed；progress B1）",
+    )
+    parser.add_argument(
         "--fake", action="store_true", help="用内存索引 + 哈希 embedder（离线冒烟）"
     )
     parser.add_argument("--sqlite", type=Path, help="用 sqlite 文件库（本地调试）")
@@ -92,8 +97,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-    if not args.doc_id and not args.batch and not args.reconcile:
-        parser.error("必须指定 --doc-id 或 --batch 或 --reconcile")
+    if not args.doc_id and not args.batch and not args.reconcile and not args.refresh_acl:
+        parser.error("必须指定 --doc-id 或 --batch 或 --reconcile 或 --refresh-acl")
 
     SessionLocal, storage, embedder, vector_store, fulltext_store = _setup(args)
     session = SessionLocal()
@@ -105,6 +110,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"consistent={r.consistent} {r.detail}"
             )
             return 0 if r.consistent else 2
+
+        if args.refresh_acl:
+            if args.doc_id:
+                doc_ids = [args.doc_id]
+            else:
+                doc_ids = get_indexed_doc_ids(session, source=args.source, limit=args.limit)
+            if not doc_ids:
+                print("无已索引文档可刷新 ACL")
+                return 0
+            n = run_acl_refresh(session=session, fulltext_store=fulltext_store, doc_ids=doc_ids)
+            print(f"ACL 刷新完成: refreshed={n} / total={len(doc_ids)}")
+            return 0
 
         if args.doc_id:
             doc_ids = [args.doc_id]

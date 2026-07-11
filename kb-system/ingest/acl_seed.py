@@ -77,12 +77,14 @@ class AclSeedStats:
     docs_classified: Counter  # classification → count
     acl_entries: int
     users: int
+    acl_groups_synced: int = 0  # 回填 documents.acl_groups 的文档数（progress B1）
 
     def summary(self) -> str:
         return (
             f"docs={self.docs_total} "
             f"classification={dict(self.docs_classified)} "
-            f"acl_entries={self.acl_entries} users={self.users}"
+            f"acl_entries={self.acl_entries} users={self.users} "
+            f"acl_groups_synced={self.acl_groups_synced}"
         )
 
 
@@ -96,6 +98,31 @@ def classify_doc(source: str, rng: random.Random) -> int:
 def group_for_source(source: str) -> str:
     """来源 → 组。未知来源归 grp_general。"""
     return SOURCE_GROUP_MAP.get(source, "grp_general")
+
+
+def sync_acl_groups(session: Session, doc_ids: list | None = None) -> int:
+    """把 doc_acl（权威）聚合回填 documents.acl_groups（去规范化快字段）。返回更新行数。
+
+    progress B1：documents.acl_groups 是 ES 索引读取的去规范化字段，但 acl_seed 早先只写
+    doc_acl 表、从不填此列 → ES 侧 acl_groups 全空、三层 ACL 第 2 层无数据可过滤。
+    本函数是该字段的**唯一派生点**：acl_groups = doc_acl 里该 doc 的 group_id 去重排序。
+    doc_acl 始终是权威，此列只是其快照，避免双写漂移。
+
+    doc_ids 为空则回填全部文档（首次全量补齐）；否则仅指定文档（增量赋权 / 撤销后同步）。
+    """
+    stmt = select(Document)
+    if doc_ids is not None:
+        if not doc_ids:
+            return 0
+        stmt = stmt.where(Document.doc_id.in_(doc_ids))
+
+    updated = 0
+    for doc in session.scalars(stmt):
+        groups = sorted(session.scalars(select(DocAcl.group_id).where(DocAcl.doc_id == doc.doc_id)))
+        if list(doc.acl_groups or []) != groups:
+            doc.acl_groups = groups
+            updated += 1
+    return updated
 
 
 def seed_users(session: Session) -> int:
@@ -149,8 +176,13 @@ def seed_acls(
         docs_classified[doc.classification] += 1
 
     user_count = 0
+    synced = 0
     if not dry_run:
         user_count = seed_users(session)
+        # B1：把 doc_acl 回填到 documents.acl_groups（ES 读的去规范化字段）。
+        # 幂等：已同步的行值不变、不计入 updated。重跑 acl_seed 即补齐存量空 acl_groups。
+        session.flush()
+        synced = sync_acl_groups(session)
 
     if not dry_run:
         session.commit()
@@ -160,6 +192,7 @@ def seed_acls(
         docs_classified=docs_classified,
         acl_entries=acl_count,
         users=user_count,
+        acl_groups_synced=synced,
     )
 
 
@@ -193,4 +226,5 @@ __all__ = [
     "group_for_source",
     "seed_acls",
     "seed_users",
+    "sync_acl_groups",
 ]

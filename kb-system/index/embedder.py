@@ -76,8 +76,14 @@ class TEIEmbedder:
                     out.append(Embedding(dense=d, sparse=s))
         return out
 
+    @staticmethod
+    def _dense_payload(batch: list[str]) -> dict:
+        # normalize=true 显式声明：Milvus dense 用 metric=IP，仅当向量 L2 归一时 IP≈cos
+        # （progress M1）。TEI /embed 默认已归一，但显式传避免部署改默认后召回静默劣化。
+        return {"inputs": batch, "normalize": True}
+
     def _embed_dense(self, client, batch: list[str]) -> list[list[float]]:  # type: ignore[no-untyped-def]
-        resp = client.post(f"{self._base}/embed", json={"inputs": batch})
+        resp = client.post(f"{self._base}/embed", json=self._dense_payload(batch))
         resp.raise_for_status()
         vecs = resp.json()
         for v in vecs:

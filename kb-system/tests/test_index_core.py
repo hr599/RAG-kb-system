@@ -8,7 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from chunk.core import chunk_one
-from index.core import get_chunked_doc_ids, index_one
+from index.core import (
+    get_chunked_doc_ids,
+    get_indexed_doc_ids,
+    index_one,
+    refresh_acl_one,
+)
 from index.embedder import FakeEmbedder
 from index.es_store import InMemoryFullTextStore
 from index.milvus_store import InMemoryVectorStore
@@ -233,3 +238,50 @@ def test_reconcile_consistent_and_inconsistent(db_session: Session) -> None:
     fts._docs.pop(next(iter(fts._docs)))
     r2 = reconcile(db_session, vs, fts)
     assert not r2.consistent and "差异" in r2.detail
+
+
+def test_refresh_acl_updates_es_without_reindex(db_session: Session) -> None:
+    """B1：refresh_acl_one 把 doc.acl_groups 刷进 ES，不改条数、不重 embed。"""
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+    n_es = fts.count()
+    n_vs = vs.count()
+
+    # 模拟赋权后（documents.acl_groups 变更）刷 ES
+    doc.acl_groups = ["grp_finance", "grp_admin"]
+    db_session.commit()
+    ok = refresh_acl_one(session=db_session, fulltext_store=fts, doc_id=doc.doc_id)
+    assert ok
+    # ES 每个 chunk 的 acl_groups 已更新；条数、Milvus 不变
+    assert fts.count() == n_es
+    assert vs.count() == n_vs
+    for d in fts._docs.values():
+        if d.doc_id == str(doc.doc_id):
+            assert d.acl_groups == ["grp_finance", "grp_admin"]
+
+    # not_current 文档不刷新
+    doc.is_current = False
+    db_session.commit()
+    assert refresh_acl_one(session=db_session, fulltext_store=fts, doc_id=doc.doc_id) is False
+
+
+def test_get_indexed_doc_ids_filters_current(db_session: Session) -> None:
+    st = InMemoryParsedStorage()
+    d1 = _make_chunked_doc(db_session, st, source="cninfo")
+    d1.status = "indexed"
+    d2 = _make_chunked_doc(db_session, st, source="github")
+    d2.status = "indexed"
+    d2.is_current = False
+    db_session.commit()
+    ids = get_indexed_doc_ids(db_session)
+    assert d1.doc_id in ids and d2.doc_id not in ids

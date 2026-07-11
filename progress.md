@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
-| 更新日期 | 2026-07-10 |
-| 当前阶段 | **M3 索引达产**（全量 1239 篇双索引写入完成，三方对账 PG=Milvus=ES=**260,972** 一致；进索引前专业审视修 H1–H4 并全量重切，见 §5.10）。此前 M3 chunking 落地（§5.8/§5.9）+ M2 解析（1239/1239）+ clean 全量（§7.3/§7.4）。下一站 **M4 检索**：混合检索 RRF + rerank + agentic grep + 生成溯源 |
+| 更新日期 | 2026-07-11 |
+| 当前阶段 | **M3 索引达产 + 进 M4 前审视**（全量 1239 篇双写、三方对账 PG=Milvus=ES=**260,972** 一致，§5.10）。进 M4 前专业审视发现并修 **B1（ES 细粒度 ACL 字段全空）**+ M1（IP 归一硬化）+ D1/D2（README 口径），B2 写入 M4 检索契约，见 §5.11。**B1 已真跑达产**：回填 1239 篇 acl_groups + 刷 ES（empty 260,972→0）+ 对账仍 260,972 一致。此前 chunking（§5.8/§5.9）+ M2 解析（1239/1239）+ clean（§7.3/§7.4）。下一站 **M4 检索**：混合检索 RRF + rerank + agentic grep + 生成溯源 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -302,7 +302,35 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 **测试**：全套 **250 passed**（此前 230 + H1/H2/H3 回归 7 + index 离线 13），ruff 干净。
 
-**遗留（非阻塞）**：① 对账「连续 3 天零差异」须 job 化定时跑（单次已过，Celery beat/cron 待接）；② p95<300ms 属 M4 混合检索基准；③ 库内 sparse 待 FlagEmbedding；④ dedup 扩容轨（§7.2 A3）。
+**遗留（非阻塞）**：① 对账「连续 3 天零差异」须 job 化定时跑（单次已过，Celery beat/cron 待接；`count()` 用 num_entities 的脆弱性见 §5.11 M2）；② p95<300ms 属 M4 混合检索基准；③ 库内 sparse 待 FlagEmbedding；④ dedup 扩容轨（§7.2 A3）；⑤ 进 M4 前审视修 B1/M1/D1/D2、B2 入 M4 契约（§5.11，B1 已真跑达产）。
+
+---
+
+## §5.11 进 M4 前专业审视（B1–B2/M1–M2/D1–D2）+ B1/M1 修复（2026-07-11）
+
+**方式**：进 M4 检索前不接受文档自陈，实读 index/（全 7 文件）+ chunk splitter/core + schema（0001–0004）+ ORM + config + acl_seed，grep 全仓核验。**结论：H1–H4 修复真修真落地、index 双写/幂等/对账口径工程质量扎实；但发现一处 M4/M5 会踩的数据层缺口（B1），两处正确性隐患（M1/M2），若干口径漂移（D1/D2）。B1/M1/D1/D2 本轮已修，B2 写入 M4 契约，M2 记为对账 job 待办。**
+
+**核验通过（实读确认，非背书）**：H1 面包屑（[splitter.py:557](kb-system/chunk/splitter.py:557)）、H2 is_parent 切分时物化（[chunk/core.py:129](kb-system/chunk/core.py:129)）、H3 HTML 表按 `<tr>` 拆（[splitter.py:408](kb-system/chunk/splitter.py:408)）均在；对账三方能对上的根因是可索引口径与对账基数都锚 `indexed_at IS NOT NULL`（[reconcile.py:37](kb-system/index/reconcile.py:37)）、空文本 chunk 不设 indexed_at（[index/core.py:96](kb-system/index/core.py:96)）——260,972 非巧合。
+
+| # | 发现（实读+grep 证实） | 严重度 | 处置 |
+|---|---|---|---|
+| **B1** | **ES 细粒度 ACL 字段全空**：`acl_seed` 只写 `doc_acl` 表、从不填 `documents.acl_groups` 数组；index 把 `doc.acl_groups`（全 `[]`）写进 ES → 260,972 个 ES chunk 的 `acl_groups=[]`，三层 ACL 第 2 层无数据可过滤（M3 没炸：空数组合法、不影响计数；但 M4 ES ACL 过滤会全表零命中或漏过） | 🔴 M4/M5 阻塞 | ✅ **已修**：① `acl_seed.sync_acl_groups()` 作为该字段**唯一派生点**（`documents.acl_groups = doc_acl.group_id 去重排序`，doc_acl 恒为权威），`seed_acls` 末尾调用 → **重跑 `python -m ingest.acl_seed` 即补齐存量 1239**；② ES-only `update_acl_by_doc`（`update_by_query`，**不重 embed、不动 Milvus**）+ `index --refresh-acl` + `run_acl_refresh`——同时是 M5 撤销<5s 的 ES 传播原语。回归测试 +5（acl_seed 3 / index 2） |
+| **B2** | **Milvus dense 命中不带组 ACL**：按设计 acl_groups 不进 Milvus，粗过滤只 tenant/classification；纯向量命中无法库内按组过滤 | 🟡 设计约束 | ✅ **写入 M4 契约**：`retrieve()` 必须对 dense 命中做检索后组权限复核（ES 求交或 PG 兜底 join），RRF 在 ACL 过滤之后融合。见 [retrieval/README.md](kb-system/retrieval/README.md) §B2 |
+| **M1** | **IP 度量依赖 TEI 隐式归一**：embedder 调 `/embed` 未传 `normalize`，Milvus `metric=IP` 仅当 L2 归一时 ≈cos；TEI 配置一变则召回静默劣化无报错 | 🟡 正确性 | ✅ **已修**：`_dense_payload` 显式 `normalize=true`（[embedder.py](kb-system/index/embedder.py)）。TEI 默认已归一 → **存量 Milvus 向量仍有效、无需重索引**。回归测试 +1 |
+| **M2** | **`count()` 用 `num_entities` 对 3 天对账 job 脆**：`upsert`/`delete_by_doc` 高频重索引下可能含未 compact 软删行 → 假"不一致"告警 | 🟡 对账可信度 | ⏸ **记为对账 job 待办**（job 化本就未接，§5.10 遗留①）：全量净跑对上了，增量重索引场景改 `query` count(\*) 或容忍 compaction 最终一致，随 Celery beat 一并落地 |
+| **D1** | README 称"Milvus dense+sparse 库内 RRF"，实际 sparse 关闭、Milvus 无 sparse 字段 | ⚪ 口径漂移 | ✅ **已修**：index/README + retrieval/README 更正为 **M4 单层跨引擎 RRF**（Milvus dense ⊕ ES BM25） |
+| **D2** | index/README 称 Milvus 粗过滤含 `dept`，schema 无此列 | ⚪ 口径漂移 | ✅ **已修**：index/README 标注 dept 为设计预留、当前未建 |
+
+**次要（非阻塞，记备查）**：① 面包屑只取直接 section 标题、无 H1>H2>H3 祖先链（代码已注为增强），待 M4 golden 验证深层小节召回；② [index/core.py](kb-system/index/core.py) `_ext_from_mime` 死导入（noqa F401）；③ 对账是三方**计数**比对非 id 集合 diff，"多 N 少 N"可互抵——测试报告若要硬证据建议加抽样 id 集合校验。
+
+**测试**：全套 **257 passed**（此前 250 + B1/M1 回归 7），ruff check/format 干净。
+
+**B1 真跑达产（2026-07-11，连本机 PG/ES/Milvus，localhost 映射端口）**：
+- **现场确认缺口**：真库实测 `documents=1239 / indexed_current=1239 / doc_acl=1239`，但 **acl_groups 空的文档=1239**（全空）——正是审视发现的 B1。
+- `python -m ingest.acl_seed`：**acl_groups_synced=1239**（回填全量；acl_entries=0/users=0 证实幂等重跑）。
+- `python -m index.cli --refresh-acl`：**refreshed=1239/1239**，耗时 2m5s（`update_by_query` 逐 doc，**零 embedding、零 Milvus 写**）。
+- `python -m index.cli --reconcile`：**PG=Milvus=ES=260,972 consistent=True**（ACL 刷新不改条数 → 证实纯字段更新）。
+- **ES 抽查**：`empty_acl` 从 260,972→**0**；分组 grp_finance 251,572 + grp_rd 9,294 + grp_general 106 = 260,972 ✓（grp_legal 缺席符合预期，govstandards 未入库 §5.5）。三层 ACL 第 2 层数据就位，M4/M5 可用。
 
 ---
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from index.embedder import Embedding, FakeEmbedder
+from index.embedder import Embedding, FakeEmbedder, TEIEmbedder
 from index.es_store import EsChunk, InMemoryFullTextStore, build_mapping
 from index.milvus_store import InMemoryVectorStore, VectorRow
 
@@ -65,6 +65,31 @@ def test_inmemory_fulltext_store_upsert_delete_count() -> None:
     assert fts.count() == 2
     fts.delete_by_doc("d1")
     assert fts.count() == 0
+
+
+def test_inmemory_fulltext_update_acl_by_doc() -> None:
+    """B1：update_acl_by_doc 就地改该 doc 所有 chunk 的 acl_groups，不动条数/文本。"""
+    fts = InMemoryFullTextStore()
+    fts.bulk_index(
+        [
+            EsChunk("c1", "d1", "文本一", "cninfo", "text", 0, "default", []),
+            EsChunk("c2", "d1", "文本二", "cninfo", "text", 0, "default", []),
+            EsChunk("c3", "d2", "别的文档", "arxiv", "text", 0, "default", ["g_old"]),
+        ]
+    )
+    fts.update_acl_by_doc("d1", ["grp_finance"])
+    assert fts._docs["c1"].acl_groups == ["grp_finance"]
+    assert fts._docs["c2"].acl_groups == ["grp_finance"]
+    assert fts._docs["c3"].acl_groups == ["g_old"]  # 其他 doc 不受影响
+    assert fts.count() == 3  # 条数不变
+    assert fts._docs["c1"].text == "文本一"  # 文本不变（不重 embed）
+
+
+def test_tei_dense_payload_requests_normalize() -> None:
+    """M1：dense embedding 显式请求 normalize=true（Milvus IP≈cos 的前提）。"""
+    payload = TEIEmbedder._dense_payload(["a", "b"])
+    assert payload["normalize"] is True
+    assert payload["inputs"] == ["a", "b"]
 
 
 def test_build_mapping_ik_and_fallback() -> None:

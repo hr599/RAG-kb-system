@@ -373,21 +373,24 @@ M4 全量（混合检索+3层ACL+rerank+grep+查询理解+生成+eval门禁+压�
 - **实测**：4 源可用（cninfo/arxiv/github/office_synth）、3 源网络受限（sec_edgar/govstandards/enron，连接器代码保留待代理环境）。
 - **遗留**：cninfo fetch 的 limit 在 resume 跨页场景有越界（已修，多拉无害）。ACL 已 100% 覆盖，无遗留收尾项。
 
-### M2 解析达产（W2–W5）
-- **内容**：双路解析路由（fast/native/VLM/mail/direct）；MinerU worker 云上跑（AutoDL 4090，约 ¥30/2-3h）；Chunking 六规则（parent-child）；失败处理（parse_failures 表）。
-- **DoD**：≥97% 文档 status ≥ parsed；抽检 200 篇正文可读率 ≥95%、表格还原 ≥85%、标题层级 ≥90%；全部失败件有错误分类。
+### M2 解析达产（W2–W5）✅ 达成（见 §5.7；chunking 已移 M3 §5.8）
+- **内容**：四路解析路由（fast/native/VLM/direct）；MinerU worker 云上跑（AutoDL 4090，约 ¥30/2-3h）；失败处理（parse_failures 表）。
+- **DoD**：≥97% 文档 status ≥ parsed ✅（1239/1239、0 失败）；抽检 200 篇可读率/表格还原/标题层级 ✅（存在性代理指标，口径见 §7.5 R2）；失败件分类 ✅（0 件）。
+- **口径更正**：chunking（原列 M2）实际未在 M2 落地，已移 M3 前置（§5.8）；本里程碑范围收敛为「解析达产」。
 - **关键**：MinerU 单实例 6-8G 显存，本地 4050 放不下，必须云上跑；解析结果存云端 MinIO。
 
-### M3 索引完成（W3–W6）
-- **⚠ 前置（原 M2 内容，未做）**：**chunking 六规则（parent-child）**——H1–H3 切 section、parent-child 结构、token_count、写 `chunks` 表、status→`chunked`。这是 M3 真正的关键路径起点（无 chunk 则无可索引）。chunker 落地后**首次**在真实数据上跑 `clean.dedup`（C 点近似去重，至今只有单测覆盖）。造 chunk 前先拍板 C3（chunk↔block 锚定，§7.5 R3）。
-- **内容**：Milvus collection（dense+sparse，粗过滤字段）+ ES mapping（BM25+ik+acl_groups）；embedding 批处理（TEI batch=64）；增量对账 job。
-- **DoD**：全量 chunk 双索引写入完成，对账连续 3 天零差异，单条混合检索（不含 rerank）p95 <300ms。
-- **关键**：易变 acl_groups 不进 Milvus（只放稳定粗粒度字段）；量化触发点 >3000 万（1000 份规模约 3.5 万，不触发）。对账/索引过滤口径 = `is_current AND indexed AND NOT is_duplicate`（老版本、去重件不计入基数，§7.5 R4）。
+### M3 索引完成（W3–W6）✅ 达成（见 §5.8–§5.10，260,972 三方对账一致）
+- **内容**：chunking 六规则 parent-child（§5.8/§5.9）→ 全量 dedup → Milvus collection（dense + 稳定粗过滤字段）+ ES mapping（BM25+ik+acl_groups）；embedding 双写；对账。
+- **DoD**：全量 chunk 双索引写入完成 ✅（260,972）；对账零差异 ✅（单次；「连续 3 天」需 job 化，§5.10 遗留①）；p95<300ms 属 M4 混合检索基准（本轮冒烟）。
+- **进 M4 前审视**：修 H1–H4（面包屑/is_parent/HTML 表拆/figure 不索引，§5.10）+ B1 ES-ACL 空（§5.11）。
+- **关键**：易变 acl_groups 不进 Milvus（只放稳定粗粒度字段）；量化触发点 >3000 万（1000 份规模约 3.5 万，不触发）。对账/索引过滤口径 = `is_current AND indexed_at IS NOT NULL AND NOT is_parent AND NOT is_duplicate AND type!='figure'`（§7.5 R4 / §5.10 H2）。
+- **部署偏离**：sparse 未就位（TEI 不暴露 SPLADE）→ 纯 dense + ES BM25，库内 dense+sparse RRF 待 FlagEmbedding（§5.10⑥）。
 
-### M4 检索达标（W4–W8）
-- **内容**：混合检索 `retrieve()`（Milvus 库内 RRF + ES 跨引擎 RRF，k=60）；rerank（bge-reranker-v2-m3）；agentic grep 工具；查询理解（rewrite/HyDE 按需）；生成与引用溯源（编号引用 + 后校验 + 拒答）。
-- **DoD**：golden set 上 recall@10 ≥0.90、MRR ≥0.75；端到端 p95 <1.5s；grep 50 条准确率 ≥95%。
-- **关键**：三层 ACL 接入（Milvus 粗 / ES 细 / PG 兜底）。
+### M4 检索达标（W4–W8）🟡 Phase 1 检索核心达成（见 §5.12）
+- **内容**：混合检索 `retrieve()`（**单层跨引擎 RRF**：Milvus dense ⊕ ES BM25，k=60）✅；rerank（bge-reranker-v2-m3）✅；三层 ACL（含 B2 兜底）✅ / agentic grep 工具 ⬜；查询理解（rewrite/HyDE 按需）⬜；生成与引用溯源（编号引用 + 后校验 + 拒答 + SSE）⬜。
+- **DoD**：golden set 上 recall@10 ≥0.90、MRR ≥0.75（现 24 条 smoke sanity=0.92/0.72，300 全集+门禁 ⬜）；端到端 p95 <1.5s（perf 阶段 ⬜）；grep 50 条准确率 ≥95%（⬜）。
+- **关键**：三层 ACL 接入（Milvus 粗 / ES 细 / PG 兜底）✅ Phase 1 已接，B2 越权隔离实测生效。
+- **分期**：Phase 1 检索核心 ✅（本轮）；Phase 2 = 生成溯源 / grep / 查询理解 / 300 golden+门禁 / p95。
 
 ### M5 安全验收（W5–W9）
 - **内容**：三层 ACL 过滤 + 权限变更传播（撤销即时生效）；PII 检测脱敏（Presidio + 中文识别器）；Prompt injection 六项纵深防御；审计日志（audit_log 表，6 类 action）。

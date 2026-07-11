@@ -36,6 +36,14 @@ class VectorStore(Protocol):
     def upsert(self, rows: list[VectorRow]) -> None: ...
     def delete_by_doc(self, doc_id: str) -> None: ...
     def count(self) -> int: ...
+    def search_dense(
+        self,
+        query_dense: list[float],
+        *,
+        tenant_id: str | None = None,
+        max_classification: int | None = None,
+        limit: int = 100,
+    ) -> list[tuple[str, str, float]]: ...
 
 
 class MilvusVectorStore:
@@ -154,6 +162,43 @@ class MilvusVectorStore:
         if self._collection is not None:
             self._collection.flush()
 
+    @staticmethod
+    def _scope_expr(tenant_id: str | None, max_classification: int | None) -> str | None:
+        """粗过滤结构化参数 → Milvus boolean expr（authz 第 1 层，稳定字段）。"""
+        clauses = []
+        if tenant_id is not None:
+            clauses.append(f'tenant_id == "{tenant_id}"')
+        if max_classification is not None:
+            clauses.append(f"classification <= {int(max_classification)}")
+        return " and ".join(clauses) if clauses else None
+
+    def search_dense(
+        self,
+        query_dense: list[float],
+        *,
+        tenant_id: str | None = None,
+        max_classification: int | None = None,
+        limit: int = 100,
+    ) -> list[tuple[str, str, float]]:
+        """dense ANN 检索（metric IP）。tenant/classification 为粗过滤（第 1 层 ACL）。
+        返回 (chunk_id, doc_id, score)；score 为内积（向量归一后≈cos）。"""
+        if self._collection is None:
+            self.ensure_collection()
+        assert self._collection is not None
+        res = self._collection.search(
+            data=[query_dense],
+            anns_field="dense",
+            param={"metric_type": "IP", "params": {"ef": max(64, limit)}},
+            limit=limit,
+            expr=self._scope_expr(tenant_id, max_classification),
+            output_fields=["doc_id"],
+        )
+        out: list[tuple[str, str, float]] = []
+        for hits in res:  # 单查询 → 单结果集
+            for h in hits:
+                out.append((str(h.id), str(h.entity.get("doc_id")), float(h.distance)))
+        return out
+
 
 class InMemoryVectorStore:
     """单测向量库：dict 存储，验证 upsert/delete/count 语义，不验向量检索质量。"""
@@ -174,6 +219,29 @@ class InMemoryVectorStore:
 
     def count(self) -> int:
         return len(self._rows)
+
+    def search_dense(
+        self,
+        query_dense: list[float],
+        *,
+        tenant_id: str | None = None,
+        max_classification: int | None = None,
+        limit: int = 100,
+    ) -> list[tuple[str, str, float]]:
+        """暴力内积 + 结构化粗过滤（验证检索管线语义，不验 ANN 性能）。"""
+
+        def dot(a: list[float], b: list[float]) -> float:
+            return sum(x * y for x, y in zip(a, b, strict=False))
+
+        scored: list[tuple[str, str, float]] = []
+        for r in self._rows.values():
+            if tenant_id is not None and r.tenant_id != tenant_id:
+                continue
+            if max_classification is not None and r.classification > max_classification:
+                continue
+            scored.append((r.chunk_id, r.doc_id, dot(query_dense, r.dense)))
+        scored.sort(key=lambda t: t[2], reverse=True)
+        return scored[:limit]
 
 
 __all__ = ["InMemoryVectorStore", "MilvusVectorStore", "VectorRow", "VectorStore"]

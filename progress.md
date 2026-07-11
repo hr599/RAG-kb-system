@@ -4,7 +4,7 @@
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
 | 更新日期 | 2026-07-11 |
-| 当前阶段 | **M3 索引达产 + 进 M4 前审视**（全量 1239 篇双写、三方对账 PG=Milvus=ES=**260,972** 一致，§5.10）。进 M4 前专业审视发现并修 **B1（ES 细粒度 ACL 字段全空）**+ M1（IP 归一硬化）+ D1/D2（README 口径），B2 写入 M4 检索契约，见 §5.11。**B1 已真跑达产**：回填 1239 篇 acl_groups + 刷 ES（empty 260,972→0）+ 对账仍 260,972 一致。此前 chunking（§5.8/§5.9）+ M2 解析（1239/1239）+ clean（§7.3/§7.4）。下一站 **M4 检索**：混合检索 RRF + rerank + agentic grep + 生成溯源 |
+| 当前阶段 | **M4 检索 Phase 1 检索核心达成**（§5.12）：`retrieve()` 脊柱真跑通——ES BM25 ∥ Milvus dense → 跨引擎 RRF(k=60) → 三层 ACL（含 B2 兜底）→ rerank → 回填 parent。实测 u_finance_mgr 查财务命中高相关、**B2 越权隔离生效**（u_rd 查财务返回 0）；smoke recall@10=0.92/MRR=0.72（sanity 非门禁）。281 passed。此前 M3 索引达产 + 进 M4 前审视修 B1/M1/D1/D2（§5.10/§5.11）。下一站 **M4 Phase 2**：生成溯源（编号引用+后校验+拒答+SSE）/ agentic grep / 查询理解 / 300 golden+门禁 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -82,7 +82,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🟢 **双写达成 / 对账单次零差** | ✅ 全量 chunking（319k）+ dedup（20,265 dup）+ 全量 embedding 双写 Milvus/ES + 对账 **PG=Milvus=ES=260,972 一致**（§5.10）。⚠ 「连续 3 天零差异」需 job 化定时跑（单次已过）；p95<300ms 属 M4 混合检索基准（本轮仅冒烟：dense 单查 338ms 冷、BM25 命中相关）。见 §5.10 |
-| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | ⬜ 未开始 | |
+| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **Phase 1 检索核心达成** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；smoke recall@10=0.92/MRR=0.72（sanity）。生成/grep/查询理解/300 golden+门禁/p95 属后续 Phase（§5.12） |
 | M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
 | M7 影子达标 | W13 | 私有栈 ≥ 云基线 90% | ⬜ 未开始 | 课题可简化 |
@@ -334,6 +334,37 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 ---
 
+## §5.12 M4 Phase 1 检索核心达成（2026-07-11）
+
+M4 全量（混合检索+3层ACL+rerank+grep+查询理解+生成+eval门禁+压测）约 4-8 周，**分期**。本轮 = **Phase 1 检索核心脊柱**：`retrieve()` 主链路真跑通、可度量，后续（生成/grep/查询理解/全量 eval）挂其上。计划批准范围：只做检索核心 + M4 内建最小 authz + 手工 smoke 集接通度量。
+
+**管线**（单层跨引擎 RRF）：`coarse_scope → embed(query).dense → ES BM25(scope+acl_groups) ∥ Milvus dense(scope) → 跨引擎 RRF(k=60) → 第3层 authz.check 兜底 → rerank(bge-reranker-v2-m3) → attach_parents`。
+
+**与 spec 三处偏离（承 §5.11，本轮遵循）**：① Milvus 纯 dense（sparse 服务未就位，非库内 dense+sparse RRFRanker）；② coarse_scope 无 dept（schema/acl_seed 未产出）；③ **B2 由第 3 层 authz.check 兜底**——Milvus 命中无 acl_groups，PG doc_acl×user_groups 权威复核在融合后、截断前过滤。
+
+**新增代码**：
+- `index/{milvus_store,es_store}.py`：`search_dense`（IP，结构化 tenant/classification 粗过滤）/ `search_bm25`（BM25+ik，tenant/classification/acl_groups 过滤）+ 两 InMemory 替身。
+- `authz/core.py`（最小）：`User` / `coarse_scope` / `AclChecker.check`（doc_acl×groups，`(doc_id, acl_version)` 缓存，bump 即失效）/ `load_user`（clearance 暂取 TEST_USERS，持久化留 M5）。
+- `retrieval/{types,fusion,rerank,core,cli}.py` + `main.py` `POST /retrieve`：`rrf_fuse` 纯函数 / `TEIReranker`（分批≤32+truncate）+`FakeReranker` / `retrieve()` + `attach_parents`。
+- `eval/{metrics,run_eval,_build_smoke}.py` + `golden/smoke.jsonl`（24 条抽取式 QA）。
+- config：`retrieval_*`（rrf_k=60/candidate_size=100/fuse_top=50/top_k=8/rerank_min_score=0.3）。
+
+**真跑达产（连本机 Milvus/ES/TEI-embed/TEI-rerank/PG/MinIO，localhost 映射端口）**：
+- **检索质量**：`u_finance_mgr` 查「公司主要控股参股公司情况」→ 融合候选 176、top-5 全高相关（"主要控股参股公司分析"），rerank 分 ~0.998，命中带 **H1 面包屑前缀**（§5.10 H1 生效）。
+- **B2 越权隔离实测**：同 cninfo 财务查询换 `u_rd`（grp_rd）→ **返回 0**（融合候选全被第 3 层剔除，truncated_by_acl=True、refused=True）。财务年报**不泄漏**给 grp_rd。
+- **正向对照**：`u_rd` 查「neural network training」→ 命中自己组 arxiv/github 文档（非一律拒绝，ACL 正确区分）。
+- **eval smoke**：24 条过 `retrieve`（作 u_admin 隔离检索质量与 ACL）→ **recall@10=0.9167 / MRR=0.7249**。⚠ smoke 是**抽取式易查询**（query 是 chunk 子串），验管线连通非语义难例，指标偏高属预期；**非门禁**。
+
+**测试**：全套 **281 passed**（此前 250 + M4 Phase1 回归 31：store search / rrf / rerank / authz / retrieve 端到端含 B2 越权隔离+回填+top_k+拒答 / metrics）。ruff check/format 干净。TEIReranker 分批逻辑由真跑验证（离线用 FakeReranker）。
+
+**部署观察**：TEI `/rerank` 同 `max_client_batch_size=32`（>32 → 422）→ `TEIReranker` 分批 ≤32 + `truncate=true`（child 可能超 reranker 最大序列长）。tei-rerank 容器本轮拉起（此前 exited）。
+
+**明确留后续 Phase / M5**：生成（编号引用/引用后校验/拒答文案/SSE `/chat`）、agentic grep 工具、query rewrite/HyDE、300 全量 golden+专项集+RAGAS/DeepEval faithfulness 门禁+Locust p95、两引擎 asyncio 并行、Milvus 库内 sparse RRF（待 FlagEmbedding）、clearance 持久化 + ACL 传播/PII/注入/审计（M5）。
+
+**遗留观察（非阻塞）**：① smoke MRR 0.72 略低于 DoD 0.75，但属抽取式 sanity 非门禁——真 300 golden（改写/语义）才是判据；② coarse_scope 无 dept、clearance 取 TEST_USERS，均 dev sim，生产化留 M5。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成
@@ -505,8 +536,8 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M3 索引达产 | `kb-system/` | 12 目录，约 113 文件，M0 基座 + M1 入库 + M2 四路解析 + clean 清洗 + M3 chunk 切分 + index 双写（250 单测）；全量索引 260,972 chunk 对账一致；下一步 M4 混合检索 |
+| 系统代码 | M4 检索 Phase 1 | `kb-system/` | 12 目录，M0 基座 + M1 入库 + M2 四路解析 + clean + M3 chunk + index 双写 + **M4 检索核心（retrieval + 最小 authz + eval smoke）**（281 单测）；全量索引 260,972 对账一致；retrieve() 脊柱真跑通、B2 越权隔离生效；下一步 M4 Phase 2 生成溯源 |
 
 ---
 
-*本文档随项目进展持续更新。下次更新节点：M4 混合检索（RRF + rerank + agentic grep + 生成溯源）。*
+*本文档随项目进展持续更新。下次更新节点：M4 Phase 2（生成溯源：编号引用 + 引用后校验 + 拒答 + SSE /chat；agentic grep；查询理解 rewrite/HyDE；300 golden + CI 门禁）。*

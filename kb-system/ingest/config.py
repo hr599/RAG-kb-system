@@ -117,6 +117,20 @@ class Settings(BaseSettings):
     # 索引批处理失败率阈值（对齐 parse/chunk 护栏）
     index_max_failure_rate: float = 0.03
 
+    # ── 检索（M4，设计文档 §5 / v2 §5）──────────────────────────────
+    # 跨引擎 RRF 常数（k=60 起步，golden set 调参，可降 30–40）
+    retrieval_rrf_k: int = 60
+    # 每引擎召回候选上限（ES size / Milvus limit）
+    retrieval_candidate_size: int = 100
+    # 融合 + ACL 后进 rerank 的候选上限
+    retrieval_fuse_top: int = 50
+    # rerank 输出（最终交付 chunk 数）
+    retrieval_top_k: int = 8
+    # rerank top-1 低于此判拒答（起步 0.3）
+    retrieval_rerank_min_score: float = 0.3
+    # HyDE 触发阈值（top-10 rerank 全低于则二次检索）——占位，本轮未用
+    retrieval_hyde_threshold: float = 0.3
+
     def sqlite_memory_url(self) -> str:
         """单测用：返回 sqlite 内存库连接串（PG 专有类型会方言回退）。"""
         return "sqlite:///:memory:"

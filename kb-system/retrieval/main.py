@@ -1,14 +1,11 @@
 """检索服务（FastAPI）。
 
-M0 阶段：仅提供 /health 与根路径，用于基座健康检查验证（v2 §1.3 DoD #1）。
+M4 Phase 1：/health + POST /retrieve（混合检索 + 三层 ACL + rerank + 回填 parent，非流式）。
 
 后续阶段交付物（v2 §5）：
-    - 混合检索管线 retrieve()：Milvus dense+sparse 库内 RRF + ES BM25 跨引擎 RRF
-    - rerank（bge-reranker-v2-m3）
     - agentic grep 工具（v2 §5.3）
     - 查询理解 rewrite/HyDE（按需，v2 §5.2）
-    - 生成与引用溯源（编号引用 + 后校验 + 拒答，v2 §5.4）
-    - 三层 ACL 过滤接入（authz 模块，v2 §6.1）
+    - 生成与引用溯源 + SSE /chat（编号引用 + 后校验 + 拒答，v2 §5.4）
 
 启动：uvicorn retrieval.main:app --reload
 """
@@ -19,6 +16,7 @@ import os
 import time
 
 from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 app = FastAPI(
@@ -65,13 +63,104 @@ async def health() -> HealthStatus:
     )
 
 
-# TODO(M4, v2 §5.1)：实现混合检索
-# async def retrieve(query: str, user: User, top_k: int = 8):
-#     scope = authz.coarse_scope(user)
-#     q_dense, q_sparse = await embed(query)
-#     bm25_hits, vec_hits = await asyncio.gather(
-#         es.search(...), milvus.hybrid_search(..., ranker=RRFRanker(k=60), ...))
-#     fused = rrf_fuse([bm25_hits, vec_hits], k=60)[:50]
-#     fused = [c for c in fused if authz.check(user, c.doc_id)]
-#     reranked = await rerank(query, fused)
-#     return attach_parents(reranked[:top_k])
+class RetrieveRequest(BaseModel):
+    query: str
+    user_id: str
+    top_k: int = 8
+    use_grep: str = "off"  # 占位：agentic grep 留后续阶段
+
+
+class RetrievedChunkOut(BaseModel):
+    chunk_id: str
+    doc_id: str
+    score: float
+    chunk_type: str
+    text: str
+    parent_text: str = ""
+
+
+class RetrieveResponse(BaseModel):
+    hits: list[RetrievedChunkOut]
+    truncated_by_acl: bool
+    refused: bool
+    n_candidates: int
+
+
+class _Components:
+    """检索组件惰性单例（首个请求构造、复用连接）。真跑需 Milvus/ES/TEI/PG 就位。"""
+
+    def __init__(self) -> None:
+        self._ready = False
+
+    def ensure(self):  # type: ignore[no-untyped-def]
+        if self._ready:
+            return
+        from authz.core import AclChecker
+        from index.embedder import TEIEmbedder
+        from index.es_store import ElasticFullTextStore
+        from index.milvus_store import MilvusVectorStore
+        from ingest.config import get_settings
+        from ingest.db import get_sessionmaker
+        from parse.storage import MinioParsedStorage
+        from retrieval.core import RetrieveConfig
+        from retrieval.rerank import TEIReranker
+
+        settings = get_settings()
+        self.session_local = get_sessionmaker()
+        self.storage = MinioParsedStorage(settings)
+        self.embedder = TEIEmbedder.from_settings(settings)
+        self.vector_store = MilvusVectorStore.from_settings(settings)
+        self.fulltext_store = ElasticFullTextStore.from_settings(settings)
+        self.reranker = TEIReranker.from_settings(settings)
+        self.checker = AclChecker()
+        self.cfg = RetrieveConfig.from_settings(settings)
+        self._ready = True
+
+
+_components = _Components()
+
+
+def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
+    from authz.core import load_user
+    from retrieval.core import RetrieveConfig, retrieve
+
+    _components.ensure()
+    cfg = RetrieveConfig(
+        rrf_k=_components.cfg.rrf_k,
+        candidate_size=_components.cfg.candidate_size,
+        fuse_top=_components.cfg.fuse_top,
+        top_k=req.top_k,
+        rerank_min_score=_components.cfg.rerank_min_score,
+    )
+    session = _components.session_local()
+    try:
+        user = load_user(session, req.user_id)
+        result = retrieve(
+            session=session,
+            storage=_components.storage,
+            embedder=_components.embedder,
+            vector_store=_components.vector_store,
+            fulltext_store=_components.fulltext_store,
+            reranker=_components.reranker,
+            checker=_components.checker,
+            user=user,
+            query=req.query,
+            cfg=cfg,
+        )
+        return RetrieveResponse(
+            hits=[RetrievedChunkOut(**vars(h)) for h in result.hits],
+            truncated_by_acl=result.truncated_by_acl,
+            refused=result.refused,
+            n_candidates=result.n_candidates,
+        )
+    finally:
+        session.close()
+
+
+@app.post("/retrieve", response_model=RetrieveResponse)
+async def retrieve_endpoint(req: RetrieveRequest) -> RetrieveResponse:
+    """混合检索（三层 ACL + rerank + 回填 parent）。同步管线在线程池跑，不阻塞事件循环。
+
+    生成与流式 /chat 留后续阶段；本端点直接返回排序后的 chunk + parent 上下文。
+    """
+    return await run_in_threadpool(_run_retrieve, req)

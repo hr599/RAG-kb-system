@@ -84,6 +84,18 @@ class Settings(BaseSettings):
     # 云机解析工作目录（推送原始文档 / MinerU 产出的临时根）
     parse_remote_workdir: str = "/root/parse-work"
 
+    # ── 切分（M3，设计文档 §4.4 / v2 §3.2）─────────────────────────
+    # parent chunk（section）token 上限；超限截断，仅供回填上下文
+    chunk_parent_max_tokens: int = 3000
+    # child chunk 目标 token 数（RecursiveCharacterTextSplitter 目标粒度）
+    chunk_child_target_tokens: int = 512
+    # child chunk 重叠比例（overlap = target * ratio）
+    chunk_child_overlap_ratio: float = 0.15
+    # 超大表格按行分块的单块 token 上限（每块重复表头）
+    chunk_table_max_tokens: int = 512
+    # 硬化：token 数 < 此值的 section 合并进相邻 section（治过度分段，见 progress §5.9）
+    chunk_min_section_tokens: int = 200
+
     def sqlite_memory_url(self) -> str:
         """单测用：返回 sqlite 内存库连接串（PG 专有类型会方言回退）。"""
         return "sqlite:///:memory:"

@@ -62,6 +62,15 @@ class ParsedStorage(Protocol):
         """写 assets/{name}(图片/表格截图)。"""
         ...
 
+    # ── chunks.jsonl(切片文本，M3 chunking 产出)──────────────────
+    def write_chunks(self, doc_id: UUID, records: list[dict]) -> None:
+        """写 parsed/{doc_id}/chunks.jsonl(chunk 文本，md_uri 指向此)。"""
+        ...
+
+    def read_chunks(self, doc_id: UUID) -> list[dict]:
+        """读 chunks.jsonl。不存在返回空 list。"""
+        ...
+
     # ── 原始层(解析的输入)──────────────────────────────────────
     def read_raw(self, doc_id: UUID) -> bytes | None:
         """从 raw 桶读取原始文档字节(解析输入)。不存在返回 None。"""
@@ -75,6 +84,7 @@ class InMemoryParsedStorage:
         self._content: dict[UUID, str] = {}
         self._blocks: dict[UUID, dict] = {}
         self._assets: dict[UUID, dict[str, bytes]] = {}
+        self._chunks: dict[UUID, list[dict]] = {}
         self._raw: dict[UUID, bytes] = {}
 
     # raw 层(测试造数据用 set_raw)
@@ -104,6 +114,13 @@ class InMemoryParsedStorage:
 
     def read_asset(self, doc_id: UUID, name: str) -> bytes | None:
         return self._assets.get(doc_id, {}).get(name)
+
+    # chunks.jsonl
+    def write_chunks(self, doc_id: UUID, records: list[dict]) -> None:
+        self._chunks[doc_id] = list(records)
+
+    def read_chunks(self, doc_id: UUID) -> list[dict]:
+        return self._chunks.get(doc_id, [])
 
 
 class MinioParsedStorage:
@@ -185,6 +202,21 @@ class MinioParsedStorage:
     # ── assets/ ─────────────────────────────────────────────────
     def write_asset(self, doc_id: UUID, name: str, content: bytes) -> None:
         self._put(self._bucket_parsed, parsed_object_key(doc_id, f"assets/{name}"), content)
+
+    # ── chunks.jsonl(切片文本)────────────────────────────────────
+    def write_chunks(self, doc_id: UUID, records: list[dict]) -> None:
+        payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records)
+        self._put(
+            self._bucket_parsed,
+            parsed_object_key(doc_id, "chunks.jsonl"),
+            payload.encode("utf-8"),
+        )
+
+    def read_chunks(self, doc_id: UUID) -> list[dict]:
+        data = self._get(self._bucket_parsed, parsed_object_key(doc_id, "chunks.jsonl"))
+        if not data:
+            return []
+        return [json.loads(line) for line in data.decode("utf-8").splitlines() if line.strip()]
 
     # ── 原始层(解析的输入)──────────────────────────────────────
     def read_raw(self, doc_id: UUID) -> bytes | None:

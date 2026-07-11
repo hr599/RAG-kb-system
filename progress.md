@@ -4,7 +4,7 @@
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
 | 更新日期 | 2026-07-10 |
-| 当前阶段 | **M2 解析达产完成**（1239/1239 全解析、DoD 5/5）+ **clean 全量实跑完成**（1239/1239 doc 级清洗、0 丢弃；实跑前 code review 修 D1–D5、实跑效果驱动修 D6–D7，见 §7.3/§7.4）。下一站 M3 索引 |
+| 当前阶段 | **M3 chunking 落地**（六规则 parent-child 手写实现 + 35 单测；小批实跑 10 篇跨四来源、`clean.dedup` 首次真实运行标 151 dup，见 §5.8）。此前 M2 解析完成（1239/1239）+ clean 全量实跑（1239/1239、0 丢弃，§7.3/§7.4）。下一站 M3 续：全量 chunking + embedding 双写 Milvus/ES + 对账 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -80,8 +80,8 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 |---|---|---|---|---|
 | **M0 基座就绪** | W2 | 全栈健康，云 API 与本地 embedding 打通，CI 可用 | ✅ **已完成** | 8 服务全 healthy；GLM-5.2 链路通；TEI 返回 1024 维；ruff+pytest 通过 |
 | M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
-| M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | ✅ **DoD 达成** | 1239/1239 全解析、0 失败；抽检 200 篇：可读率 100%、标题层级 97%、cninfo 表格还原 100%。四路解析器落地（fast/vlm/direct/native），见 §5.7 |
-| M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | ⬜ 未开始 | |
+| M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
+| M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🚧 **chunking 落地** | ✅ chunker 六规则 + 35 单测 + 小批实跑（§5.8）；`clean.dedup` 首跑真实数据。**剩余**：全量 chunking + embedding 双写 Milvus/ES + 对账 job。见 §6 M3 |
 | M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | ⬜ 未开始 | |
 | M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
@@ -114,24 +114,25 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 ### 5.3 代码骨架现状
 
-**M1 + 清洗后：53 文件，9 模块（新增 clean）**：
+**M3 chunking 后：约 101 文件，含业务模块 ingest/parse/clean/chunk**：
 
 | 模块 | 文件数 | 现状 | 业务代码 |
 |---|---|---|---|
 | deploy/ | 4 | ✅ 完整配置（compose + litellm + embedEtcd + README） | docker-compose.infra.yml / litellm_config.yaml |
 | retrieval/ | 3 | M0 起活跃，`/health` 可跑 | main.py（FastAPI app，`/` + `/health`） |
-| ingest/ | 13 | ✅ **M1 业务代码完成** | config/models/db/storage/core/acl_seed + connectors/（7 连接器+base+cli_util+http_util） |
-| clean/ | 5 | ✅ **清洗环节完成** | rules（6 规则）/ pipeline（编排）/ dedup（MinHash）+ README |
-| alembic/ | 4 | ✅ 迁移 | env.py + 0001_init_schema（6 表）+ 0002_cleaning（清洗字段/表） |
-| tests/ | 8 | ✅ 57 用例全过 | smoke(2)+ingest_core(6)+acl_seed(10)+connector_resume(7)+clean_rules(18)+clean_pipeline(8)+dedup(6) |
+| ingest/ | 19 | ✅ **M1 业务代码完成** | config/models/db/storage/core/acl_seed + connectors/（7 连接器+base+cli_util+http_util） |
+| parse/ | 21 | ✅ **M2 业务代码完成** | router/core/runner/storage/cli + parsers/（fast/vlm/native/direct/_headings）+ `_` 执行脚本 |
+| clean/ | 7 | ✅ **清洗环节完成** | rules（6 规则）/ pipeline / dedup（MinHash）/ cli / _sample_probe + README |
+| chunk/ | 7 | ✅ **M3 chunking 完成** | tokenizer / splitter（六规则）/ core（chunk_one+text_provider）/ runner / cli + README |
+| alembic/ | 6 | ✅ 迁移 | env.py + 0001_init_schema（6 表）+ 0002_cleaning + 0003_versioning |
+| tests/ | 19 | ✅ 225 用例全过 | ingest/acl/connector + parse(router/storage/core/runner/fast/headings/native/vlm) + clean(rules/pipeline/dedup) + chunk(tokenizer/splitter/core/runner) |
 | .ci/ | 2 | CI 配置 | ruff.toml + README |
-| parse/ | 2 | M2 占位 | 无（清洗环节在 clean/，解析路由待 M2） |
-| index/ | 2 | M3 占位 | 无 |
+| index/ | 2 | 🚧 M3 续（双写） | 无（chunk 已就位，待 embedding 双写 Milvus/ES） |
 | authz/ | 2 | M5 占位 | 无 |
 | eval/ | 2 | W6+ 占位 | 无 |
 | 根级 | 5 | pyproject.toml / .env.example / .gitignore / README.md / alembic.ini | — |
 
-**业务代码**：ingest（入库去重+ACL+连接器）+ clean（清洗规则+管线+去重）+ alembic（2 迁移）。
+**业务代码**：ingest（入库去重+ACL+连接器）+ parse（四路解析）+ clean（清洗规则+管线+去重）+ chunk（六规则切分）+ alembic（3 迁移）。
 
 ### 5.4 GitHub 仓库
 
@@ -199,6 +200,67 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 **测试**：新增 test_parse_headings(7) + test_parse_native(5) + fast 表格/页码用例，parse 相关全过；全套 171 passed（1 例 test_dedup 既有 flaky，见 §7 #10）。
 
+> ⚠ **口径更正（2026-07-10 进 M3 前审视）**：本节标题原为「解析达产」，但 M2 原列内容里的 **chunking（六规则 parent-child）实际未落地**——`chunks` 表零数据、状态流止于 `parsed`、`clean.dedup` 从未在真实数据上跑过。已移为 M3 头号前置。DoD「5/5」中的可读率/表格还原/标题层级均为**存在性代理指标**（脚本 `_dod_qc.py` 测"无乱码/有表结构/有标题"，非"无遗漏/单元格保真/层级正确"），且抽样用 `hash()` 加盐不可复现。详见 §7.5。解析器本身质量扎实，此处仅更正验收口径与范围。
+
+---
+
+## §5.8 M3 chunking 落地（2026-07-10）
+
+补齐 §7.5 R1 的地基缺口。新增 `chunk/` 模块（平行 ingest/parse/clean，7 文件 + README），把已解析清洗的 `content.md` 按设计 §4.4 / v2 §3.2 **六规则**切成 parent-child chunk，写 `chunks` 表 + `parsed/{doc_id}/chunks.jsonl`，`status→chunked`。
+
+**六规则实现**（`chunk/splitter.py`，纯函数）：① H1–H3 切 section→parent（≤3000 token 截断）② section 内递归字符切→child（512 token、overlap 15%）③ 表格整块不拆（超大表按行分块重复表头）④ 图片→figure 块 ⑤ 代码按顶格 def/class 边界切 ⑥ child 记 parent_chunk_id。
+
+**关键决策**（计划审批已定）：
+- **手写忠实等价 langchain** `MarkdownHeaderTextSplitter`/`RecursiveCharacterTextSplitter`（设计 §4.4 点名）——切分器是稳定接口背后内部实现、下游产物一致、零外部依赖可离线单测。
+- **token 用 CJK 感知启发式**（`chunk/tokenizer.py`，CJK≈1/拉丁~4字符每 token），可插拔，后续可换真 BGE tokenizer。
+- **C3 解（R3）**：chunk 锚定已清洗 `content.md`；`blocks.json` 保留供 M4 按文本近似定位页码（非字节同步）。
+- **chunk 文本落 MinIO** `chunks.jsonl`（chunks 表无 text 列），`md_uri=parsed/{doc_id}/chunks.jsonl#<seq>`；dedup 的 `text_provider` 亦从此取。
+- **tree-sitter 延后**（规则5 用关键字启发式）、**Contextual Retrieval 不做**（设计定为试点期可选）、**无新迁移**（chunks 表 0001 已够）。
+
+**验证（端到端真跑，连本机 PG+MinIO 映射端口）**：
+- 实跑前实测 `parsed=1239 / chunked=0 / chunks=0`——**正是 R1 缺口的现场确认**。
+- 小批 10 篇跨四来源全 `chunked` 0 失败：cninfo 5 篇（含 VLM 产出，HTML 财报表整块保留、figure 提取）、github 3 篇（代码按 def/class 切成 code 块、markdown README 出表、纯文本无标题回退）、arxiv 2 篇（MinerU 图片→figure 块）。
+- **`clean.dedup` 首次真实运行**（真 provider 从 chunks.jsonl 取文本）：1603 text chunk → 24 簇、标 151 dup；抽查确为真样板（"单位：元"表头、逐字重复的会计政策段），无假阳。
+- 内容质量抽查：MinerU HTML 财报表 `<table><tr><td>` 结构完整成单块、正文无乱码。
+
+**测试**：新增 35 用例（tokenizer 6 + splitter 14 + core 12 + runner 3），覆盖六规则 + 幂等重建 + parent-child 链接 + dedup 真实 provider；**全套 225 passed**（此前 190），ruff check/format 干净。
+
+**遗留（非阻塞）**：全量 chunking（1239 篇）+ 全量 dedup 未跑（本轮小批验证，同 M2 全量跑模式，属 M3 续）；tree-sitter 精确边界、真 BGE tokenizer 记为后续增强。
+
+---
+
+## §5.9 M3 全量 chunking + 质量量化 + 硬化（2026-07-10）
+
+§5.8 落地切分器后，本轮全量跑 + 用数据量化切分质量 + 据数据硬化。**方法论**：chunk 无内在标准答案，终审是 M4 recall/MRR；本轮用**内在结构代理指标**（探针 `chunk/_quality.py`）判断"结构是否健康、要不要索引前硬化"。
+
+**① 全量 chunking + 质量体检发现问题**：全量 1239 篇切出 41.7 万 chunk（**12× 设计估算 3.5 万**）。探针 + 抽样定位：
+- **切分器本身没问题**——arxiv（MinerU 干净输入）碎块率 5%、切口整齐 71%、中位 333 token，教科书级。
+- **真问题是 cninfo fast-path 过度分段**（§7.5 R2 解析质量顺流）：775 篇产 40 万 chunk、**碎块率 49.7%**（半数 text 块 <50 token，如"晟楠科技 837006"/"单位：元"），根因是字号/序号启发式把短行过度升标题→迷你 section→迷你叶子块。
+- 表格 15.7 万：抽 40 篇 6177 张表，**83% 是 ≥4 行真财务表**（chunker 正确整块保留），仅 ~12% 单行/单格伪表来自解析。
+
+**② 硬化（splitter.py 加两个后处理，不动核心逻辑）**：
+- **合并迷你 section**：token <200 的 section 贪心合并进相邻段（标题降级为正文行、不丢结构）；治过度分段。
+- **表格 ≥2 行门槛**：竖线/HTML 表需表头+≥1 数据行才算独立 table，单行伪表折回正文。
+- 配置化：`CHUNK_MIN_SECTION_TOKENS=200`；`+5` 回归测试。
+
+**③ 硬化后全量重切效果（数据对比）**：
+
+| 指标 | 硬化前 | 硬化后 |
+|---|---|---|
+| 总 chunk | 417k | **319k**（-24%） |
+| 碎块率(<50tok) | 47.7% | **6.6%** |
+| 检索单元中位 token | 144 | **253** |
+| 200–512 甜区占比 | 41% | **57%** |
+| 覆盖率疑似丢内容 | 17 篇 | **2 篇** |
+
+分来源碎块率：cninfo 49.7%→7.0%、arxiv 0.5%、github 1.4%、office_synth 52%→0%。表格仅减 526（证实未误伤真表）。覆盖率 1.05（没丢内容）。**切分现判定为健康**（终审仍待 M4 recall）。
+
+**④ parent-child indexable 决策（数据定案）**：仅回填 parent = 3.8 万（12%）、检索单元 = 28 万（88%）。**M3 索引层只 embed 检索单元（非 parent 的 chunk），parent 走 backfill**（"命中 child 回填 parent"，设计 §5.2）。区分方式：被任一 chunk 的 `parent_chunk_id` 指向者 = 仅回填 parent。索引时加 `is_parent`/`indexable` 标记或查询时算。
+
+**⑤ 全量 dedup**：在最终 chunk 上跑，**159,532 text chunk → 11,093 簇、标 21,849 dup（13.7%）**，耗时 **28min23s**。marks 落 `chunks.is_duplicate`，供 M3 索引排除。13.7% 符合 cninfo 年报样板密度（会计政策/免责声明/法规跨 775 报告重复）。**性能观察见 §7.2 A3**——纯 Python datasketch 16 万 chunk 跑 28min/1.6GB，扩容轨（350 万 chunk）须换 C 加速或分片。
+
+**测试**：全套 **230 passed**（此前 225 + 硬化 5），ruff 干净。新增探针 `chunk/_quality.py`（离线自测）、查看器 `chunk/_inspect.py`。
+
 ---
 
 ## §6 后续阶段待办（M1–M9）
@@ -215,9 +277,10 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 - **关键**：MinerU 单实例 6-8G 显存，本地 4050 放不下，必须云上跑；解析结果存云端 MinIO。
 
 ### M3 索引完成（W3–W6）
+- **⚠ 前置（原 M2 内容，未做）**：**chunking 六规则（parent-child）**——H1–H3 切 section、parent-child 结构、token_count、写 `chunks` 表、status→`chunked`。这是 M3 真正的关键路径起点（无 chunk 则无可索引）。chunker 落地后**首次**在真实数据上跑 `clean.dedup`（C 点近似去重，至今只有单测覆盖）。造 chunk 前先拍板 C3（chunk↔block 锚定，§7.5 R3）。
 - **内容**：Milvus collection（dense+sparse，粗过滤字段）+ ES mapping（BM25+ik+acl_groups）；embedding 批处理（TEI batch=64）；增量对账 job。
 - **DoD**：全量 chunk 双索引写入完成，对账连续 3 天零差异，单条混合检索（不含 rerank）p95 <300ms。
-- **关键**：易变 acl_groups 不进 Milvus（只放稳定粗粒度字段）；量化触发点 >3000 万（1000 份规模约 3.5 万，不触发）。
+- **关键**：易变 acl_groups 不进 Milvus（只放稳定粗粒度字段）；量化触发点 >3000 万（1000 份规模约 3.5 万，不触发）。对账/索引过滤口径 = `is_current AND indexed AND NOT is_duplicate`（老版本、去重件不计入基数，§7.5 R4）。
 
 ### M4 检索达标（W4–W8）
 - **内容**：混合检索 `retrieve()`（Milvus 库内 RRF + ES 跨引擎 RRF，k=60）；rerank（bge-reranker-v2-m3）；agentic grep 工具；查询理解（rewrite/HyDE 按需）；生成与引用溯源（编号引用 + 后校验 + 拒答）。
@@ -271,7 +334,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 |---|---|---|---|
 | C1 | **幂等标记缺陷**：pipeline 用 `cleaning_flags != 0` 判"已清洗"，但 `normalize_headings`/去重复段/繁简的 `flag=0`，"清洗后无规则命中"的干净文档永远不被标记、每轮重扫 | 效率 + 状态可判定性 | ✅ **已实现**：加 `FLAG_CLEANED=16` 位，成功时无条件置位；幂等 guard 改为 `cleaning_flags & FLAG_CLEANED or 有 discard 记录` |
 | C2 | **NFKC + 繁简无差别套所有来源**：伤 github 代码全角字面量/grep 精确匹配（M4 DoD）、伤 arxiv 公式 math-italic/上下标 | 正确性（代码/公式保真） | ✅ **已实现**：`_rules_for_source` 按来源分档——github 仅去控制符（`remove_garbled_chars(apply_nfkc=False)`，1 条规则）；arxiv 不 NFKC/不繁简（5 条）；中文全量（6 条） |
-| C3 | **content.md 清洗后 blocks.json 不同步**：删行/删段后两者错位，引用溯源定位漂移 | 潜在正确性（M4 引用溯源） | ⏸ **缓（待决策）**：是架构决策非机械修。当前清洗只删版面家具/重复（本就非引用目标），漂移小。建议 M4 建引用溯源时定：引用锚 blocks.json（未清洗结构）而正文用 content.md（已清洗）；或清洗提到 block 级、两产物同源重生成 |
+| C3 | **content.md 清洗后 blocks.json 不同步**：删行/删段后两者错位，引用溯源定位漂移 | 潜在正确性（引用溯源） | 🔺 **提级为 M3 决策（原缓到 M4）**：chunk↔block 关联在**造 chunk 那一刻**建立——chunker 切已清洗的 content.md，而带 bbox/page_idx 的 blocks.json 是未清洗、已错位；chunk 一旦存 `md_uri` 指向 cleaned 正文，引用链从 chunk 诞生起就断。故须**在 M3 chunking 落地前拍板**：引用锚 blocks.json（未清洗结构）而正文用 content.md，或清洗提到 block 级、两产物同源重生成。拖到 M4 = 返工（§7.5 R3） |
 | C4 | **`is_too_short` 100 字符一刀切**：github 合法短代码/短配置被整份丢弃 | 数据损失（代码检索） | ✅ **已实现**：`_min_chars_for_source` github→1（仅挡真空文件），其余→100 |
 | C5 | **缺批处理 CLI** | 卡执行 | ✅ **已实现**：`clean/cli.py`（`--doc-id/--batch/--source/--limit/--sqlite`），镜像 parse.cli，幂等靠 FLAG_CLEANED；sqlite 冒烟通过 |
 | C6 | **arxiv 数学 token 内插空格**：MinerU 产出 `c _ { t }` 而非 `c_{t}`，伤公式精确匹配 | 检索（公式精确匹配） | ⏸ **缓/弃**：折叠 `$...$` 内空格有破坏 LaTeX 风险（`\alpha \beta`→误并），收益边际。除非 golden set 证实伤检索，否则不做 |
@@ -289,6 +352,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 |---|---|---|---|
 | A1 | **送 LLM 前上下文裁剪**：现 rerank → `attach_parents` 回填 parent，无裁剪 | M4 生成 | **非架构缺口，属 measure-first 调参级增强**。本规模（1000 份 + 32k 上下文）token 不是瓶颈，真实收益是**降噪提 faithfulness/引用精度**而非省 token。**风险**：句级裁剪破坏表格/代码/指代（删定义句致保留句不可解读），对刚还原的财报表格尤危。**前置**：先在 golden set 上验证上下文噪声是否确实拉低 faithfulness；证实才做，且**按 block 粒度裁剪、表格/代码整块保留**，复用现有 reranker 打分零新依赖。不满足证据不做。 |
 | A2 | **用户追问作隐式负反馈**：现反馈仅显式 👍/👎（真实点击率通常 <5%），追问/改写这一失败信号被浪费 | M9 反馈闭环 | **成立且低成本**：同一 conversation 内短时重问语义高相似问题（embedding 相似度阈值）→ 标 `implicit_negative`，复用现有 feedback 快照管线。**风险**：须区分"改写重问同一问题（不满）"vs"顺势追问更深（满意的 drill-down）"，否则误报污染标注队列。**护栏**：隐式信号进**独立低置信队列**，人工评审后才可进 golden set，不自动提级；§5.4 多轮意图解析可复用做此区分。 |
+| A3 | **chunk dedup 扩容不可行**：`clean.dedup` 用纯 Python `datasketch` MinHash，实测 16 万 chunk（1000 份规模）跑 >14min、占 1.6GB。设计扩容轨（10 万份≈350 万 chunk）下线性外推 = 数小时~不可行 | 扩容（非课题范围） | **1000 份可当一次性任务接受**；扩容前须改造，方案（择一/组合）：① 换 C 加速 MinHash（`datasketch` 的 `MinHash.bulk`/ `redis` 后端，或 `rensa`/`simhash` C 实现）；② **按来源/租户分片**并行（跨源近重复少，分片损失小）；③ 只对"高重复风险"子集（同源年报/模板）跑，其余跳过。记为扩容待办，本课题规模不实现。 |
 
 ---
 
@@ -343,6 +407,26 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 
 ---
 
+## §7.5 进 M3 前专业审视（2026-07-10）
+
+**方式**：进 M3 前不接受文档自陈，实读 schema（3 迁移 + ORM）、解析核心链路、fast 解析器、clean 全部规则、dedup、DoD 自评脚本，独立核验声称。**结论：解析/清洗代码质量扎实（D1–D7 修复是真问题真修），但里程碑口径与验收证据需更正，且一处地基缺口需在 M3 补齐。** 下列 R1–R4 已回填到 §4 里程碑表 / §5.7 / §6 M3 / §7.1 C3。
+
+| # | 发现 | 严重度 | 依据 | 处置 |
+|---|---|---|---|---|
+| R1 | **chunking 不存在**：全仓无 chunker（无切片函数 / 无 MarkdownHeaderTextSplitter）；`parse_one` 状态止于 `parsed`（[core.py:138](kb-system/parse/core.py)），ORM 注释的 `chunked` 无人产出；`chunks` 表零数据；`clean.dedup` 的 `text_provider`（"M2 后从 content.md 切片读"）从未实现，C 点去重从未在真实数据跑过（仅单测手工造 Chunk 行） | 🔴 地基缺口 | grep `chunk` 仅命中表定义/dedup/注释 | ✅ **已补（2026-07-10，见 §5.8）**：新增 `chunk/` 模块（六规则 parent-child，手写等价 langchain splitter）；实跑前实测确认 `chunked=0/chunks=0`（正是本缺口），小批 10 篇 chunk 后 `clean.dedup` **首次真实运行**标 151 dup（真 provider 路径）。M2 口径已更正为「解析达产、chunking 移 M3」 |
+| R2 | **DoD「5/5」建立在存在性代理指标上**：`_dod_qc.py` 的「可读率」=`legit_ratio≥0.98 且 readable>0.3`（[:105](kb-system/parse/_dod_qc.py)）测"无乱码"非"无遗漏"（漏 60% 内容仍打 100%）；「表格还原」仅测 cninfo 上 `tables>0` 二值存在（[:116](kb-system/parse/_dod_qc.py)），非单元格保真（全乱的表也算还原）；「标题层级」=`headings>0` 非层级正确；抽样 `random.seed(hash(src))`（[:95](kb-system/parse/_dod_qc.py)）字符串 hash 加盐 → 跨运行/机器**不可复现**，"抽检 200 篇"非固定审计集 | 🟡 证据软于声称 | 脚本口径 | 解析大概率真做得好，但测试报告须**如实标注为代理指标**，或补保真度度量（源文比对/单元格抽检/人工可读）；抽样固定 seed。已在 §5.7 + §4 表加注 |
+| R3 | **C3（content.md/blocks.json 错位）实为 M3 决策非 M4**：chunk↔block 关联在造 chunk 时建立——chunker 切已清洗 content.md，blocks.json（带 bbox/page_idx，未清洗）已错位；chunk 存 `md_uri` 指向 cleaned 正文后，引用链从诞生起断 | 🟡 拖延=返工 | §7.1 C3 原缓到 M4 | **提级为 M3 chunking 前置决策**：引用锚 blocks 还是 content 必须先定。已改 §7.1 C3 |
+| R4 | **索引/对账过滤口径需含 `is_duplicate`**：dedup 标记 `is_duplicate=True` 但不删行；M3 双写与对账须显式排除，否则去重件被索引 + 污染对账基数 | ⚪ 提醒 | [dedup.py:155](kb-system/clean/dedup.py) + §7#8 | 口径 = `is_current AND indexed AND NOT is_duplicate`。已写入 §6 M3 |
+
+**次要观察（非阻塞，记备查）**：
+- **dedup 保留者跨文档语义薄**：`_keep_key=(seq,cid)`（[dedup.py:126](kb-system/clean/dedup.py)），跨文档去重时 seq（文档内序号）几乎全撞、退化为按 uuid 选。运行时确定（chunk_id 已固化，非 flaky），但"保留首个"跨文档无实义——M3 真实跑时若在意保留者归属（如保留高 classification 文档的 chunk），需改排序键。
+- **fast 表格抽取失败静默**：[fast.py:169](kb-system/parse/parsers/fast.py) `find_tables()` 裸 except 降级为无表，无计数/告警——拿"表格还原"当 DoD 却不知它失败了多少次。M3 若重视表格 chunk，建议加失败计数器。
+- **验收证据未沉淀为 artifact**：190 测试全为离线单测；"1239/1239 全量实跑"是真跑但自证，仓库除脚本外无落盘产物（计数/样本/diff）。测试报告交付物需固化这些 DoD 证据。
+
+**未做**：本轮为静态代码审视 + 声称核验，未起 DB/MinIO 重跑实测（无外部服务）。
+
+---
+
 ## §8 文档清单
 
 | 文档 | 版本 | 位置 | 说明 |
@@ -350,8 +434,8 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M1 + 清洗 | `kb-system/` | 9 模块，53 文件，M0 基座 + M1 数据入库 + clean 清洗环节（57 单测） |
+| 系统代码 | M3 chunking | `kb-system/` | 12 目录，约 101 文件，M0 基座 + M1 入库 + M2 四路解析 + clean 清洗 + M3 chunk 六规则切分（225 单测）；下一步 embedding 双写索引 |
 
 ---
 
-*本文档随项目进展持续更新。下次更新节点：M2 解析达产启动时。*
+*本文档随项目进展持续更新。下次更新节点：M3 全量 chunking + embedding 双索引双写时。*

@@ -24,6 +24,8 @@ dependencies = [
     "litellm>=1.40",
     "httpx>=0.27",
     "python-multipart>=0.0.9",
+    # chunk 级近似去重（clean.dedup，M3 起真实运行；MinHash+LSH，纯 Python）
+    "datasketch>=1.6",
 ]
 
 [project.optional-dependencies]
@@ -33,10 +35,11 @@ dev = [
     "pytest>=8.2",
     "pytest-asyncio>=0.23",
 ]
-# M1 office_synth 连接器依赖（合成 docx/pptx）
+# M1 office_synth 连接器依赖（合成 docx/pptx）；native 解析器读 xlsx 用 openpyxl
 office = [
     "python-docx>=1.1",
     "python-pptx>=0.6",
+    "openpyxl>=3.1",
 ]
 # M2 解析依赖（fast path PDF 文本层检测；MinerU 装在云 GPU 上，不进本机依赖）
 parse = [
@@ -69,7 +72,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.ruff.lint.isort]
-known-first-party = ["clean", "ingest", "parse", "index", "retrieval", "authz", "eval"]
+known-first-party = ["chunk", "clean", "ingest", "parse", "index", "retrieval", "authz", "eval"]
 
 # ───────────────────────────── pytest ─────────────────────────────
 [tool.pytest.ini_options]

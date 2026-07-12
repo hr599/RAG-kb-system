@@ -83,7 +83,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--batch", action="store_true", help="批量索引所有待索引文档")
     parser.add_argument("--source", type=str, help="按来源过滤")
     parser.add_argument("--limit", type=int, default=2000, help="批量最多处理数（默认 2000）")
-    parser.add_argument("--reconcile", action="store_true", help="双索引对账（PG vs Milvus vs ES）")
+    parser.add_argument(
+        "--reconcile", action="store_true", help="双索引对账（PG×ES 硬核 + Milvus 弱参考）"
+    )
+    parser.add_argument(
+        "--milvus-tolerance",
+        type=int,
+        default=0,
+        help="对账时 Milvus num_entities 近似值的容差（默认 0 严格；>0 吸收 compaction 滞后）",
+    )
     parser.add_argument(
         "--refresh-acl",
         action="store_true",
@@ -104,7 +112,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     session = SessionLocal()
     try:
         if args.reconcile:
-            r = reconcile(session, vector_store, fulltext_store)
+            r = reconcile(
+                session, vector_store, fulltext_store, milvus_tolerance=args.milvus_tolerance
+            )
             print(
                 f"对账: PG={r.pg_indexed} Milvus={r.milvus} ES={r.es} "
                 f"consistent={r.consistent} {r.detail}"

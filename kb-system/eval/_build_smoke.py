@@ -4,6 +4,12 @@
 **这是抽取式易查询（query 是 chunk 内子串）——只验检索管线连通，非语义难例。**
 真正的 300 全量 golden（RAGAS 合成 + 人工校对 + 改写/多跳/拒答专项）留后续阶段。
 
+审视 A3 修复：
+- query 去重：github 等源文档头部模板相同会抽出完全相同的 query（绑定不同 gold → 歧义虚高），
+  已出现的 query 跳过。
+- 随机抽样：原 order_by(seq).limit(1) 总取 doc 首个 chunk（标题/公司名等强 BM25 信号），
+  改为取该 doc 全部 text chunk 后随机选一个，让抽样覆盖正文深处。
+
 用法（真跑需 PG + MinIO）：
     python -m eval._build_smoke --per-source 6 --out eval/golden/smoke.jsonl
 """
@@ -13,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import random
 import re
 from pathlib import Path
 
@@ -37,15 +44,18 @@ def _query_from_text(text: str) -> str | None:
     return None
 
 
-def build(per_source: int) -> list[dict]:
+def build(per_source: int, *, seed: int = 42) -> list[dict]:
+    """构造 smoke 集。seed 固定保证可复现（审视 A3 随机抽样）。"""
     from ingest.db import get_sessionmaker
     from parse.storage import MinioParsedStorage
 
     settings = get_settings()
     storage = MinioParsedStorage(settings)
     session = get_sessionmaker()()
+    rng = random.Random(seed)
     out: list[dict] = []
     qid = 0
+    seen_queries: set[str] = set()  # query 去重（审视 A3）：避免同模板 query 绑不同 gold
     try:
         for source in _SOURCES:
             # 取该来源若干已索引、当前版本、可索引的 text chunk
@@ -62,25 +72,32 @@ def build(per_source: int) -> list[dict]:
                 if picked >= per_source:
                     break
                 text_map = {r["seq"]: r for r in storage.read_chunks(did)}
-                chunk = session.scalar(
-                    select(Chunk)
-                    .where(
-                        Chunk.doc_id == did,
-                        Chunk.is_parent == False,  # noqa: E712
-                        Chunk.is_duplicate == False,  # noqa: E712
-                        Chunk.chunk_type == "text",
+                # 审视 A3：取该 doc 全部可索引 text chunk，随机选一个（非总取首个）
+                chunks = list(
+                    session.scalars(
+                        select(Chunk)
+                        .where(
+                            Chunk.doc_id == did,
+                            Chunk.is_parent == False,  # noqa: E712
+                            Chunk.is_duplicate == False,  # noqa: E712
+                            Chunk.chunk_type == "text",
+                        )
+                        .order_by(Chunk.seq)
                     )
-                    .order_by(Chunk.seq)
-                    .limit(1)
                 )
-                if chunk is None:
+                if not chunks:
                     continue
+                chunk = rng.choice(chunks)
                 rec = text_map.get(chunk.seq)
                 if not rec:
                     continue
                 query = _query_from_text(rec.get("text", ""))
                 if not query:
                     continue
+                # 审视 A3：query 去重——同模板 query 绑不同 gold 会致评估歧义
+                if query in seen_queries:
+                    continue
+                seen_queries.add(query)
                 qid += 1
                 out.append(
                     {

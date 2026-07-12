@@ -106,7 +106,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(
             f"候选={result.n_candidates} 返回={len(result.hits)} "
-            f"truncated_by_acl={result.truncated_by_acl} refused={result.refused}"
+            f"acl_filtered={result.n_acl_filtered} "
+            f"truncated_by_acl={result.truncated_by_acl} "
+            f"truncated_by_fuse_top={result.truncated_by_fuse_top} "
+            f"refused={result.refused}"
         )
         for i, h in enumerate(result.hits, 1):
             preview = h.text.replace("\n", " ")[:80]

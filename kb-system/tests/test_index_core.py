@@ -18,6 +18,7 @@ from index.embedder import FakeEmbedder
 from index.es_store import InMemoryFullTextStore
 from index.milvus_store import InMemoryVectorStore
 from index.reconcile import reconcile
+from index.runner import run_acl_refresh
 from ingest.models import Chunk, Document
 from parse.storage import InMemoryParsedStorage
 
@@ -234,10 +235,78 @@ def test_reconcile_consistent_and_inconsistent(db_session: Session) -> None:
     r = reconcile(db_session, vs, fts)
     assert r.consistent and r.pg_indexed == r.milvus == r.es > 0
 
-    # 制造不一致：ES 删一个 doc
+    # 制造 ES 偏差（硬核不一致，不受 tolerance 吸收）
     fts._docs.pop(next(iter(fts._docs)))
     r2 = reconcile(db_session, vs, fts)
-    assert not r2.consistent and "差异" in r2.detail
+    assert not r2.consistent
+    assert "ES" in r2.detail and "硬核" in r2.detail
+
+
+def test_reconcile_milvus_drift_absorbed_by_tolerance(db_session: Session) -> None:
+    """S2：Milvus 弱参考——num_entities 偏差由 milvus_tolerance 吸收。
+
+    PG×ES 硬核相等时，Milvus 近似偏差在容差内判一致、超容差判不一致。
+    """
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+    r0 = reconcile(db_session, vs, fts)
+    n = r0.milvus
+    assert r0.pg_indexed == r0.es  # 硬核相等前提
+
+    # 制造 Milvus 偏差 1（模拟 num_entities 滞后）
+    from index.milvus_store import VectorRow
+
+    vs._rows["__phantom__"] = VectorRow(
+        chunk_id="__phantom__",
+        dense=[0.0] * 1024,
+        sparse={},
+        doc_id=str(doc.doc_id),
+        tenant_id="default",
+        classification=0,
+    )
+    # milvus_tolerance=0 → Milvus 偏差致不一致
+    r1 = reconcile(db_session, vs, fts, milvus_tolerance=0)
+    assert not r1.consistent
+    assert r1.milvus == n + 1
+    assert "Milvus" in r1.detail
+    # milvus_tolerance=1 → 吸收 Milvus 偏差，判一致（PG×ES 仍硬核相等）
+    r2 = reconcile(db_session, vs, fts, milvus_tolerance=1)
+    assert r2.consistent
+
+
+def test_reconcile_es_drift_not_absorbed_by_tolerance(db_session: Session) -> None:
+    """S2：ES 是硬核——即便 milvus_tolerance 很大，ES 偏差仍判不一致。
+
+    这正是弱化 Milvus 对账的要点：ES 精确 count 必须与 PG 严格相等，无容差。
+    """
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+
+    # 制造 ES 偏差（删一条）——即便 milvus_tolerance=1000，ES 硬核不等仍判不一致
+    fts._docs.pop(next(iter(fts._docs)))
+    r = reconcile(db_session, vs, fts, milvus_tolerance=1000)
+    assert not r.consistent
+    assert "ES" in r.detail
 
 
 def test_refresh_acl_updates_es_without_reindex(db_session: Session) -> None:
@@ -260,6 +329,7 @@ def test_refresh_acl_updates_es_without_reindex(db_session: Session) -> None:
     # 模拟赋权后（documents.acl_groups 变更）刷 ES
     doc.acl_groups = ["grp_finance", "grp_admin"]
     db_session.commit()
+    acl_ver_before = doc.acl_version
     ok = refresh_acl_one(session=db_session, fulltext_store=fts, doc_id=doc.doc_id)
     assert ok
     # ES 每个 chunk 的 acl_groups 已更新；条数、Milvus 不变
@@ -268,11 +338,92 @@ def test_refresh_acl_updates_es_without_reindex(db_session: Session) -> None:
     for d in fts._docs.values():
         if d.doc_id == str(doc.doc_id):
             assert d.acl_groups == ["grp_finance", "grp_admin"]
+    # C3：refresh 后 bump acl_version（第 3 层缓存失效不变量）
+    assert doc.acl_version == acl_ver_before + 1
 
     # not_current 文档不刷新
     doc.is_current = False
     db_session.commit()
     assert refresh_acl_one(session=db_session, fulltext_store=fts, doc_id=doc.doc_id) is False
+
+
+def test_run_acl_refresh_persists_acl_version_across_session(
+    sqlite_engine, db_session: Session
+) -> None:
+    """S1：run_acl_refresh 的 acl_version bump 必须跨 session 持久化。
+
+    原假绿：同 session 读断言通过，但 run_acl_refresh 默认不 commit → CLI 退出后
+    acl_version 丢失 → 第 3 层 AclChecker 缓存不失效 → 权限撤销无法即时生效（撞红线2）。
+    本测试关掉 session A、开 session B 重查，抓"不 commit"的回归。
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+    acl_ver_before = db_session.get(Document, doc.doc_id).acl_version
+
+    # 改 acl_groups 后跑 run_acl_refresh（真跑入口）
+    db_session.get(Document, doc.doc_id).acl_groups = ["grp_finance", "grp_admin"]
+    db_session.commit()
+    run_acl_refresh(session=db_session, fulltext_store=fts, doc_ids=[doc.doc_id])
+
+    # 关掉 session A，开全新 session B（同 engine，数据持久）重查
+    doc_id = doc.doc_id
+    db_session.close()
+    SessionB = sessionmaker(bind=sqlite_engine, future=True)
+    sb = SessionB()
+    try:
+        doc_b = sb.get(Document, doc_id)
+        assert doc_b is not None
+        # S1 核心：acl_version bump 已落库（若 run_acl_refresh 没 commit，这里仍是旧值）
+        assert doc_b.acl_version == acl_ver_before + 1, (
+            "acl_version bump 未持久化——run_acl_refresh 缺 commit，撞红线2"
+        )
+    finally:
+        sb.close()
+
+
+def test_run_acl_refresh_commit_each_false_also_persists(
+    sqlite_engine, db_session: Session
+) -> None:
+    """S1 兜底：commit_each=False 时，循环结束的最终 commit 仍保证 acl_version 落库。"""
+    from sqlalchemy.orm import sessionmaker
+
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+    acl_ver_before = db_session.get(Document, doc.doc_id).acl_version
+
+    run_acl_refresh(session=db_session, fulltext_store=fts, doc_ids=[doc.doc_id], commit_each=False)
+
+    doc_id = doc.doc_id
+    db_session.close()
+    SessionB = sessionmaker(bind=sqlite_engine, future=True)
+    sb = SessionB()
+    try:
+        doc_b = sb.get(Document, doc_id)
+        assert doc_b.acl_version == acl_ver_before + 1
+    finally:
+        sb.close()
 
 
 def test_get_indexed_doc_ids_filters_current(db_session: Session) -> None:

@@ -152,6 +152,13 @@ class MilvusVectorStore:
         self._collection.delete(f'doc_id == "{doc_id}"')
 
     def count(self) -> int:
+        """近似计数（num_entities）：基于 segment 元数据，flush 后较准但删除后可能不即降。
+
+        Milvus 是 ANN 引擎，num_entities 是 segment 级近似统计（非精确 COUNT(*)，删除后
+        可能不即降）。**对账的硬核判据是 PG×ES 严格相等**（reconcile.py），Milvus 侧用此
+        近似值 + tolerance 做弱参考（吸收 compaction 滞后）。强求 Milvus 精确 count 是反模式
+        ——曾尝试 query 翻页但撞 Milvus 的 offset+limit≤16384 硬顶（审视 S2），已放弃。
+        """
         if self._collection is None:
             self.ensure_collection()
         assert self._collection is not None
@@ -188,15 +195,17 @@ class MilvusVectorStore:
         res = self._collection.search(
             data=[query_dense],
             anns_field="dense",
-            param={"metric_type": "IP", "params": {"ef": max(64, limit)}},
+            # ef 候选池取 4× 返回数（审视 C9）：HNSW 的 ef 应远大于 limit 以保证召回质量，
+            # ef==limit 时近似"取前 limit 个"召回偏低。下限 64 保最小搜索预算。
+            param={"metric_type": "IP", "params": {"ef": max(64, limit * 4)}},
             limit=limit,
             expr=self._scope_expr(tenant_id, max_classification),
             output_fields=["doc_id"],
         )
         out: list[tuple[str, str, float]] = []
-        for hits in res:  # 单查询 → 单结果集
-            for h in hits:
-                out.append((str(h.id), str(h.entity.get("doc_id")), float(h.distance)))
+        # 单查询 → res[0] 是唯一结果集（审视 C8）：原 `for hits in res` 脆弱，批量查询时会合并。
+        for h in res[0]:
+            out.append((str(h.id), str(h.entity.get("doc_id")), float(h.distance)))
         return out
 
 
@@ -231,7 +240,8 @@ class InMemoryVectorStore:
         """暴力内积 + 结构化粗过滤（验证检索管线语义，不验 ANN 性能）。"""
 
         def dot(a: list[float], b: list[float]) -> float:
-            return sum(x * y for x, y in zip(a, b, strict=False))
+            # strict=True（审视替身忠实度）：维度不匹配应报错而非静默截断
+            return sum(x * y for x, y in zip(a, b, strict=True))
 
         scored: list[tuple[str, str, float]] = []
         for r in self._rows.values():

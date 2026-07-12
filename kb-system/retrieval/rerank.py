@@ -11,7 +11,10 @@ Reranker Protocol：生产 TEIReranker；离线 FakeReranker（词重叠确定�
 from __future__ import annotations
 
 import logging
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,14 @@ class TEIReranker:
         self._base = base_url.rstrip("/")
         self._batch = batch_size
         self._timeout = timeout
+        self._client: httpx.Client | None = None  # 懒加载复用连接池（审视 C7）
+
+    def _c(self):  # type: ignore[no-untyped-def]
+        import httpx
+
+        if self._client is None:
+            self._client = httpx.Client(timeout=self._timeout)
+        return self._client
 
     @classmethod
     def from_settings(cls, settings) -> TEIReranker:  # type: ignore[no-untyped-def]
@@ -36,21 +47,19 @@ class TEIReranker:
     def rerank(self, query: str, texts: list[str]) -> list[tuple[int, float]]:
         if not texts:
             return []
-        import httpx
-
         out: list[tuple[int, float]] = []
-        with httpx.Client(timeout=self._timeout) as client:
-            for start in range(0, len(texts), self._batch):
-                batch = texts[start : start + self._batch]
-                # truncate=true：child 文本可能超 reranker 最大序列长，交由服务端截断而非报错
-                resp = client.post(
-                    f"{self._base}/rerank",
-                    json={"query": query, "texts": batch, "truncate": True},
-                )
-                resp.raise_for_status()
-                for e in resp.json():
-                    # index 是批内下标，回加批偏移还原为全局下标
-                    out.append((start + int(e["index"]), float(e["score"])))
+        client = self._c()
+        for start in range(0, len(texts), self._batch):
+            batch = texts[start : start + self._batch]
+            # truncate=true：child 文本可能超 reranker 最大序列长，交由服务端截断而非报错
+            resp = client.post(
+                f"{self._base}/rerank",
+                json={"query": query, "texts": batch, "truncate": True},
+            )
+            resp.raise_for_status()
+            for e in resp.json():
+                # index 是批内下标，回加批偏移还原为全局下标
+                out.append((start + int(e["index"]), float(e["score"])))
         out.sort(key=lambda x: (-x[1], x[0]))
         return out
 

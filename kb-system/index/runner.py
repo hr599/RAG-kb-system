@@ -111,12 +111,18 @@ def run_acl_refresh(
     session: Session,
     fulltext_store: FullTextStore,
     doc_ids: list[UUID],
-    commit_each: bool = False,
+    commit_each: bool = True,
 ) -> int:
     """批量把 doc.acl_groups 同步到 ES（ACL-only，不重 embed）。返回刷新的文档数。
 
     progress B1：ES 侧 acl_groups 曾全空（acl_seed 只写 doc_acl）；本路径把已索引文档的
-    组权限刷进 ES，供 M4/M5 细粒度 ACL 过滤。纯 ES 更新，Milvus/PG 状态不变。
+    组权限刷进 ES，供 M4/M5 细粒度 ACL 过滤。ES 侧更新 acl_groups；PG 侧 refresh_acl_one
+    bump acl_version（第 3 层缓存失效 key，撤销即时生效红线2）。
+
+    ⚠ commit 语义（审视 S1 修复）：默认 commit_each=True（对齐 run_index_batch）。
+    refresh_acl_one 改了 doc.acl_version（PG），必须 commit 才落库——否则第 3 层
+    AclChecker 的缓存 key 不变，权限撤销无法即时生效（撞红线2）。无论 commit_each 与否，
+    循环结束都有最终 commit 兜底。
     """
     fulltext_store.ensure_index()
     refreshed = 0
@@ -126,8 +132,15 @@ def run_acl_refresh(
                 refreshed += 1
         except Exception:  # noqa: BLE001 - 单文档异常不炸整批
             logger.exception("run_acl_refresh: doc_id=%s ACL 刷新异常", doc_id)
+            if commit_each:
+                session.rollback()
+            continue
         if commit_each:
             session.commit()
+    # 兜底 commit（审视 S1）：commit_each=False 时整批改动在此落库，
+    # 防止 acl_version bump 在 session 退出后丢失。
+    if not commit_each:
+        session.commit()
     logger.info("ACL 刷新完成: refreshed=%d / total=%d", refreshed, len(doc_ids))
     return refreshed
 

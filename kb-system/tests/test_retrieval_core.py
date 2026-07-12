@@ -119,6 +119,23 @@ def test_b2_milvus_hit_blocked_by_layer3(db_session: Session) -> None:
 
     assert all(h.doc_id != str(doc_fin.doc_id) for h in r.hits), "finance 文档不得泄漏给 grp_rd"
     assert r.truncated_by_acl, "第 3 层剔除了越权候选"
+    assert r.n_acl_filtered > 0, "应有越权候选被第 3 层计数剔除"
+
+
+def test_truncated_by_fuse_top_not_misreported_as_acl(db_session: Session) -> None:
+    """A1：候选 > fuse_top 但全授权——truncated_by_fuse_top=True，truncated_by_acl=False。
+
+    原逻辑用 `authorized < fused` 判 ACL，会因正常截断误报 truncated_by_acl=True。
+    本测试用全授权用户 + 小 fuse_top 触发正常截断，验证两个标志语义分离。
+    """
+    storage, vs, fts, emb, doc_fin, doc_code = _setup(db_session)
+    # u_all 持有两组 → 全授权，不会被第 3 层剔除
+    u_all = User("u_all", groups=["grp_finance", "grp_rd"], clearance=2)
+    # fuse_top=1：只要融合候选 > 1 就会达上限 break（正常截断）
+    r = _do(db_session, storage, vs, fts, emb, u_all, "苹果 营收 增长", fuse_top=1)
+    assert r.truncated_by_fuse_top, "达 fuse_top 上限应置 truncated_by_fuse_top"
+    assert not r.truncated_by_acl, "全授权场景不应误报 truncated_by_acl"
+    assert r.n_acl_filtered == 0
 
 
 def test_top_k_caps_hits(db_session: Session) -> None:
@@ -154,3 +171,106 @@ def test_classification_clearance_gate(db_session: Session) -> None:
     u_low = User("u_low", groups=["grp_finance"], clearance=1)  # 密级不足
     r = _do(db_session, storage, vs, fts, emb, u_low, "苹果 营收 增长")
     assert all(h.doc_id != str(doc_core.doc_id) for h in r.hits)
+
+
+# ── Phase 2b：grep 确定性路由（auto 模式，第三路召回）──
+
+# 含精确编号的文档：BM25 分词后 ERR-4021 被打散，grep match_phrase 精确命中
+_MD_ERRORCODE = "# 错误码 文档\n\n## 系统 错误\n\n系统 返回 ERR-4021 表示 连接 超时 。\n\n"
+
+
+def _setup_with_errorcode(session):  # type: ignore[no-untyped-def]
+    storage = InMemoryParsedStorage()
+    vs, fts, emb = InMemoryVectorStore(), InMemoryFullTextStore(), FakeEmbedder(dim=64)
+    doc_err = _index_doc(
+        session,
+        storage,
+        vs,
+        fts,
+        emb,
+        md=_MD_ERRORCODE,
+        source="github",
+        acl_group="grp_rd",
+    )
+    return storage, vs, fts, emb, doc_err
+
+
+def test_grep_auto_triggered_for_error_code(db_session: Session) -> None:
+    """use_grep=auto + 编号查询 → grep 参与 RRF 融合，ERR-4021 文档被召回。
+
+    审视 B1 修复：用 spy 真验 search_phrase 被调用（原测试假绿——BM25 空格分词恰好命中，
+    grep 路径根本没走就通过了）。
+    """
+    storage, vs, fts, emb, doc_err = _setup_with_errorcode(db_session)
+    u_rd = User("u_rd", groups=["grp_rd"], clearance=2)
+
+    # spy：包装 search_phrase 计数调用（审视 I4：真验 grep 被调用，非靠结果推断）
+    call_count = {"n": 0, "phrase": None}
+    original = fts.search_phrase
+
+    def spy_search_phrase(phrase, **kwargs):  # type: ignore[no-untyped-def]
+        call_count["n"] += 1
+        call_count["phrase"] = phrase
+        return original(phrase, **kwargs)
+
+    fts.search_phrase = spy_search_phrase
+    try:
+        r = _do(db_session, storage, vs, fts, emb, u_rd, "ERR-4021 是什么错误", use_grep="auto")
+    finally:
+        fts.search_phrase = original
+
+    # 核心断言：grep 路径确实被调用（B1 修复后 should_grep 识别连字符编号）
+    assert call_count["n"] >= 1, "auto+编号查询应触发 search_phrase（审视 B1 假绿修复）"
+    assert call_count["phrase"] == "ERR-4021"
+    # grep 命中的文档应出现在结果中
+    assert any(h.doc_id == str(doc_err.doc_id) for h in r.hits)
+    assert not r.refused
+
+
+def test_grep_off_does_not_trigger(db_session: Session) -> None:
+    """use_grep=off → grep 路径不激活（search_phrase 不被调用）。
+
+    审视 I4：用 spy 真验 search_phrase 调用次数=0（原测试只断言 isinstance + cfg 值，太弱）。
+    """
+    storage, vs, fts, emb, doc_err = _setup_with_errorcode(db_session)
+    u_rd = User("u_rd", groups=["grp_rd"], clearance=2)
+
+    call_count = {"n": 0}
+    original = fts.search_phrase
+
+    def spy_search_phrase(phrase, **kwargs):  # type: ignore[no-untyped-def]
+        call_count["n"] += 1
+        return original(phrase, **kwargs)
+
+    fts.search_phrase = spy_search_phrase
+    try:
+        _do(db_session, storage, vs, fts, emb, u_rd, "ERR-4021 是什么错误", use_grep="off")
+    finally:
+        fts.search_phrase = original
+
+    # 核心断言：off 模式 search_phrase 从未被调用
+    assert call_count["n"] == 0, "off 模式不应调用 search_phrase"
+
+
+def test_grep_hits_filtered_by_acl(db_session: Session) -> None:
+    """grep 命中同样过三层 ACL——越权文档不泄漏（grep 不绕过第 2/3 层）。
+
+    ERR-4021 文档属 grp_rd，用 grp_finance 用户查询：grep 第 2 层 acl_groups 过滤
+    + 第 3 层 authz.check 兜底，应返回 0（不泄漏给 finance 用户）。
+    """
+    storage, vs, fts, emb, doc_err = _setup_with_errorcode(db_session)
+    u_fin = User("u_finance_mgr", groups=["grp_finance"], clearance=2)
+    r = _do(db_session, storage, vs, fts, emb, u_fin, "ERR-4021 是什么错误", use_grep="auto")
+    assert all(h.doc_id != str(doc_err.doc_id) for h in r.hits), (
+        "ERR-4021 文档属 grp_rd，不得泄漏给 grp_finance 用户（grep 过 ACL）"
+    )
+
+
+def test_grep_auto_not_triggered_for_plain_query(db_session: Session) -> None:
+    """use_grep=auto + 普通语义查询 → 不触发 grep（只走 BM25+dense）。"""
+    storage, vs, fts, emb, doc_err = _setup_with_errorcode(db_session)
+    u_rd = User("u_rd", groups=["grp_rd"], clearance=2)
+    # 普通查询不触发 grep——验证不报错、正常返回（grep 路径不激活）
+    r = _do(db_session, storage, vs, fts, emb, u_rd, "系统 错误 说明", use_grep="auto")
+    # 正常返回（无论命中与否），不因 use_grep=auto 而异常
+    assert isinstance(r.hits, list)

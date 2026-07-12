@@ -43,9 +43,12 @@ class RetrieveConfig:
     fuse_top: int = 50  # 融合 + ACL 后进 rerank 的上限
     top_k: int = 8  # rerank 输出
     rerank_min_score: float = 0.3  # 低于此判拒答（仅置标志，文案在生成阶段）
+    use_grep: str = "off"  # Phase 2b：grep 确定性路由（auto/off/on，见 grep_router）
 
     @classmethod
     def from_settings(cls, settings) -> RetrieveConfig:  # type: ignore[no-untyped-def]
+        # 审视 I3：from_settings 不读 use_grep——grep 策略由调用方决定（端点层透传 req.use_grep，
+        # eval 层按 golden 类型设 auto）。配置层保守默认 off，避免无心开启多一路 ES 查询。
         return cls(
             rrf_k=getattr(settings, "retrieval_rrf_k", 60),
             candidate_size=getattr(settings, "retrieval_candidate_size", 100),
@@ -58,9 +61,11 @@ class RetrieveConfig:
 @dataclass
 class RetrieveResult:
     hits: list[RetrievedChunk] = field(default_factory=list)
-    truncated_by_acl: bool = False  # 第 3 层兜底移除了候选（越权隔离生效）
+    truncated_by_acl: bool = False  # 有越权剔除且授权项未填满 fuse_top（结果质量受影响）
+    truncated_by_fuse_top: bool = False  # 因达 fuse_top 上限而 break（正常截断，非越权）
     refused: bool = False  # rerank top-1 低于阈值 / 无命中
     n_candidates: int = 0  # 融合后（ACL 前）候选数
+    n_acl_filtered: int = 0  # 第 3 层剔除的越权候选数（观测/调试用）
 
 
 def _load_chunk_meta(session: Session, chunk_ids: list[str]) -> dict[str, tuple[UUID, int]]:
@@ -118,21 +123,55 @@ def retrieve(
     es_hits = [Hit(c, d, s) for c, d, s in es_raw]
     vec_hits = [Hit(c, d, s) for c, d, s in vec_raw]
 
-    fused = rrf_fuse({"bm25": es_hits, "dense": vec_hits}, k=cfg.rrf_k)
+    # Phase 2b：grep 确定性路由（第三路召回，设计 §5.3 触发策略①）
+    # use_grep=auto 时，grep_router 识别编号/引号串/代码标识符 → search_phrase 精确匹配。
+    # grep_hits 与 bm25/dense 并列进 RRF 融合（fusion.py 已支持任意引擎数）。
+    # ACL 天然继承：search_phrase 复用同款 filter（tenant/classification/acl_groups 第 2 层），
+    # 融合后统一过第 3 层 authz.check 兜底（grep 不绕过三层 ACL）。
+    rankings: dict[str, list[Hit]] = {"bm25": es_hits, "dense": vec_hits}
+    if cfg.use_grep == "auto" or cfg.use_grep == "on":
+        from retrieval.grep_router import extract_phrase, should_grep
+
+        if cfg.use_grep == "on" or should_grep(query):
+            phrase = extract_phrase(query) if cfg.use_grep == "auto" else query
+            if phrase:
+                grep_raw = fulltext_store.search_phrase(
+                    phrase,
+                    tenant_id=scope.tenant_id,
+                    max_classification=scope.max_classification,
+                    acl_groups=user.groups,
+                    size=cfg.candidate_size,
+                )
+                rankings["grep"] = [Hit(c, d, s) for c, d, s in grep_raw]
+
+    fused = rrf_fuse(rankings, k=cfg.rrf_k)
 
     # 第 3 层兜底（闭 B2）：先过滤后截断，避免越权命中把授权项挤出 fuse_top。
+    # 区分两种截断（审视 A1）：① ACL 真剔除越权候选（truncated_by_acl）② 达 fuse_top 上限
+    # 正常 break（truncated_by_fuse_top）。原逻辑用 `authorized < fused` 判 ACL，会因正常
+    # 截断误报 truncated_by_acl=True，使 B2 越权隔离的"证据"不可靠。
     authorized = []
+    n_acl_filtered = 0
+    hit_fuse_top = False
     for f in fused:
         if checker.check(session, user, f.doc_id):
             authorized.append(f)
-        if len(authorized) >= cfg.fuse_top:
-            break
-    truncated_by_acl = len(authorized) < len(fused)
+            if len(authorized) >= cfg.fuse_top:
+                hit_fuse_top = True
+                break
+        else:
+            n_acl_filtered += 1
+    truncated_by_acl = n_acl_filtered > 0 and len(authorized) < cfg.fuse_top
+    truncated_by_fuse_top = hit_fuse_top
 
     if not authorized:
         # 融合有候选但全被 ACL 剔除（越权隔离）：n_candidates 如实报融合数
         return RetrieveResult(
-            truncated_by_acl=truncated_by_acl, refused=True, n_candidates=len(fused)
+            truncated_by_acl=truncated_by_acl,
+            truncated_by_fuse_top=truncated_by_fuse_top,
+            refused=True,
+            n_candidates=len(fused),
+            n_acl_filtered=n_acl_filtered,
         )
 
     # 取 child 文本供 rerank（spec：rerank 用细粒度 child，回填在 rerank 之后）
@@ -175,8 +214,10 @@ def retrieve(
     return RetrieveResult(
         hits=hits,
         truncated_by_acl=truncated_by_acl,
+        truncated_by_fuse_top=truncated_by_fuse_top,
         refused=refused,
         n_candidates=len(fused),
+        n_acl_filtered=n_acl_filtered,
     )
 
 

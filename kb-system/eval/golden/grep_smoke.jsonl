@@ -1,0 +1,5 @@
+{"qid": "grep-001", "query": "ERR-4021", "gold_doc_ids": [], "gold_chunk_ids": [], "type": "error-code", "note": "骨架——gold_doc_ids/gold_chunk_ids 待真跑索引后人工标注（见 ANNOTATION_GUIDE.md）"}
+{"qid": "grep-002", "query": "transformers.AutoModelForCausalLM", "gold_doc_ids": [], "gold_chunk_ids": [], "type": "code-identifier", "note": "骨架"}
+{"qid": "grep-003", "query": "max_model_len", "gold_doc_ids": [], "gold_chunk_ids": [], "type": "code-identifier", "note": "骨架"}
+{"qid": "grep-004", "query": "RTX4050", "gold_doc_ids": [], "gold_chunk_ids": [], "type": "alphanumeric-code", "note": "骨架"}
+{"qid": "grep-005", "query": "IPv6", "gold_doc_ids": [], "gold_chunk_ids": [], "type": "alphanumeric-code", "note": "骨架"}

@@ -69,7 +69,16 @@ class FullTextStore(Protocol):
         *,
         tenant_id: str | None = None,
         max_classification: int | None = None,
-        acl_groups: list[str] | None = None,
+        acl_groups: list[str],
+        size: int = 100,
+    ) -> list[tuple[str, str, float]]: ...
+    def search_phrase(
+        self,
+        phrase: str,
+        *,
+        tenant_id: str | None = None,
+        max_classification: int | None = None,
+        acl_groups: list[str],
         size: int = 100,
     ) -> list[tuple[str, str, float]]: ...
 
@@ -108,6 +117,13 @@ class ElasticFullTextStore:
             self._client = Elasticsearch(self._url, basic_auth=self._auth)
         return self._client
 
+    @staticmethod
+    def _bad_request_error():  # type: ignore[no-untyped-def]
+        """惰性取 BadRequestError（避免模块顶层依赖 elasticsearch，单测无 ES 也能导入）。"""
+        from elasticsearch import BadRequestError
+
+        return BadRequestError
+
     def ensure_index(self) -> None:
         client = self._c()
         if client.indices.exists(index=self._index):
@@ -115,8 +131,10 @@ class ElasticFullTextStore:
         body = build_mapping(self._use_ik)
         try:
             client.indices.create(index=self._index, **body)
-        except Exception:  # noqa: BLE001 - ik 插件缺失时回退 standard 分词
-            logger.warning("ES 建索引失败（可能缺 ik 插件），回退 standard 分词")
+        except self._bad_request_error() as e:
+            # 精确捕获：ik 插件缺失时 analyzer 名解析失败抛 BadRequestError，回退 standard
+            # 分词。其余异常（磁盘水位/权限/集群 red）不吞，向上抛避免留半成品 mapping（审视 C4）。
+            logger.warning("ES 建索引失败（可能缺 ik 插件），回退 standard 分词：%s", e)
             client.indices.create(index=self._index, **build_mapping(use_ik=False))
         logger.info("ES index %s 已创建", self._index)
 
@@ -141,7 +159,12 @@ class ElasticFullTextStore:
             }
             for d in docs
         ]
-        bulk(self._c(), actions)
+        # bulk 默认 raise_on_error=True：部分失败会抛 BulkIndexError 向上传播（fail-fast，
+        # 由 index runner 的 except 兜底计 failed）。审视 M1：原 `success, failed = bulk(...)`
+        # 的 failed 是死代码（raise_on_error=True 下永远 []）。refresh=True 与 delete/update
+        # 一致，紧随的 count() 能立即查到刚写数据。
+        bulk(self._c(), actions, refresh=True)
+        logger.debug("ES bulk_index: %d docs → %s", len(docs), self._index)
 
     def update_acl_by_doc(self, doc_id: str, acl_groups: list[str]) -> None:
         """就地更新该 doc 所有 chunk 的 acl_groups——不重 embed、不动 Milvus。
@@ -150,7 +173,7 @@ class ElasticFullTextStore:
         （M5 <5s，红线2）都靠更新此字段，用 update_by_query 脚本改 _source.acl_groups，
         避免为一个 ACL 字段变更重跑 embedding。
         """
-        self._c().update_by_query(
+        resp = self._c().update_by_query(
             index=self._index,
             query={"term": {"doc_id": doc_id}},
             script={
@@ -161,14 +184,24 @@ class ElasticFullTextStore:
             conflicts="proceed",
             refresh=True,
         )
+        # conflicts="proceed" 会跳过版本冲突项不抛异常；记 conflict 计数避免静默（审视 C6）——
+        # ACL 撤销并发写时若被静默跳过会撞红线2（撤销<5s）。
+        n_conflict = resp.get("version_conflicts", 0)
+        if n_conflict:
+            logger.warning(
+                "ES update_acl_by_doc %s: %d 版本冲突被跳过（可能与重索引并发）", doc_id, n_conflict
+            )
 
     def delete_by_doc(self, doc_id: str) -> None:
-        self._c().delete_by_query(
+        resp = self._c().delete_by_query(
             index=self._index,
             query={"term": {"doc_id": doc_id}},
             conflicts="proceed",
             refresh=True,
         )
+        n_conflict = resp.get("version_conflicts", 0)
+        if n_conflict:
+            logger.warning("ES delete_by_doc %s: %d 版本冲突被跳过", doc_id, n_conflict)
 
     def count(self) -> int:
         client = self._c()
@@ -181,22 +214,59 @@ class ElasticFullTextStore:
         *,
         tenant_id: str | None = None,
         max_classification: int | None = None,
-        acl_groups: list[str] | None = None,
+        acl_groups: list[str],
         size: int = 100,
     ) -> list[tuple[str, str, float]]:
         """BM25 检索（text 走 ik_smart）+ 结构化过滤（第 1 层 tenant/classification
-        + 第 2 层 acl_groups terms）。返回 (chunk_id, doc_id, _score)。"""
+        + 第 2 层 acl_groups terms）。返回 (chunk_id, doc_id, _score)。
+
+        ⚠ acl_groups 必填（审视 B2）：store 裸契约下忘传即越权读全 tenant。原 None 默认值
+        是 fail-open，改必填从契约层消除。调用方必须显式传用户组（空组 = fail-closed）。
+        """
         filters: list[dict] = []
         if tenant_id is not None:
             filters.append({"term": {"tenant_id": tenant_id}})
         if max_classification is not None:
             filters.append({"range": {"classification": {"lte": int(max_classification)}}})
-        if acl_groups is not None:
-            # 细过滤：文档 acl_groups 与用户组有交集才可见（空组 → 永不命中，fail-closed）
-            filters.append({"terms": {"acl_groups": list(acl_groups)}})
+        # 细过滤：文档 acl_groups 与用户组有交集才可见（空组 → 永不命中，fail-closed）
+        filters.append({"terms": {"acl_groups": list(acl_groups)}})
         body = {
             "size": size,
             "query": {"bool": {"must": [{"match": {"text": query}}], "filter": filters}},
+            "_source": ["doc_id"],
+        }
+        resp = self._c().search(index=self._index, **body)
+        out: list[tuple[str, str, float]] = []
+        for h in resp["hits"]["hits"]:
+            out.append((h["_id"], h["_source"].get("doc_id", ""), float(h["_score"])))
+        return out
+
+    def search_phrase(
+        self,
+        phrase: str,
+        *,
+        tenant_id: str | None = None,
+        max_classification: int | None = None,
+        acl_groups: list[str],
+        size: int = 100,
+    ) -> list[tuple[str, str, float]]:
+        """精确短语匹配（match_phrase，grep 路径）+ 同款 ACL 过滤。返回 (chunk_id, doc_id, _score)。
+
+        与 search_bm25 的区别：match 要求分词后的 token 全部出现且**顺序相邻**（分词 OR），
+        match_phrase 要求 token 序列作为**连续短语**出现。对编号/错误码/代码标识符这类
+        BM25 分词后打散的精确串，match_phrase 召回更准（设计 §5.3 grep 触发场景）。
+
+        acl_groups 必填（审视 B2，与 search_bm25 契约一致）：store 裸契约下忘传即越权读全 tenant。
+        """
+        filters: list[dict] = []
+        if tenant_id is not None:
+            filters.append({"term": {"tenant_id": tenant_id}})
+        if max_classification is not None:
+            filters.append({"range": {"classification": {"lte": int(max_classification)}}})
+        filters.append({"terms": {"acl_groups": list(acl_groups)}})
+        body = {
+            "size": size,
+            "query": {"bool": {"must": [{"match_phrase": {"text": phrase}}], "filter": filters}},
             "_source": ["doc_id"],
         }
         resp = self._c().search(index=self._index, **body)
@@ -237,25 +307,64 @@ class InMemoryFullTextStore:
         *,
         tenant_id: str | None = None,
         max_classification: int | None = None,
-        acl_groups: list[str] | None = None,
+        acl_groups: list[str],
         size: int = 100,
     ) -> list[tuple[str, str, float]]:
-        """朴素词重叠打分 + 同款过滤（验证管线语义 + ACL 过滤，不验 BM25 质量）。"""
+        """朴素词重叠打分 + 同款过滤（验证管线语义 + ACL 过滤，不验 BM25 质量）。
+
+        acl_groups 必填（审视 B2），与生产 ElasticFullTextStore 契约一致。
+        """
         q_terms = {t for t in query.lower().split() if t}
-        allowed = set(acl_groups) if acl_groups is not None else None
+        allowed = set(acl_groups)
         scored: list[tuple[str, str, float]] = []
         for d in self._docs.values():
             if tenant_id is not None and d.tenant_id != tenant_id:
                 continue
             if max_classification is not None and d.classification > max_classification:
                 continue
-            if allowed is not None and not (set(d.acl_groups) & allowed):
+            if not (set(d.acl_groups) & allowed):
                 continue  # 无交集不可见（含空组 fail-closed）
             d_terms = d.text.lower().split()
             overlap = sum(1 for t in d_terms if t in q_terms)
             if overlap > 0 or not q_terms:
                 scored.append((d.chunk_id, d.doc_id, float(overlap)))
         scored.sort(key=lambda t: t[2], reverse=True)
+        return scored[:size]
+
+    def search_phrase(
+        self,
+        phrase: str,
+        *,
+        tenant_id: str | None = None,
+        max_classification: int | None = None,
+        acl_groups: list[str],
+        size: int = 100,
+    ) -> list[tuple[str, str, float]]:
+        """精确子串匹配（grep 路径离线替身）+ 同款 ACL 过滤。
+
+        生产用 ES match_phrase（分词后连续短语），离线替身用 Python 子串包含——
+        语义近似（精确匹配非分词 OR），验证管线连通 + ACL 过滤，不验 match_phrase 分词细节。
+
+        ⚠ 审视 I5 语义差异：match_phrase 在 ik 分词后的 token 序列上匹配（如 "ERR-4021"
+        被 ik 拆成 ["err","4021"]，match_phrase 要求连续）；Python 子串在字符层匹配
+        （"ERR-4021" 作为整体字符序列）。对 ASCII 编号差异小（字符连续 = token 连续），
+        对无空格中文（ik 可能拆词边界不同于字符边界）可能有差异。离线替身验管线连通 +
+        ACL，不验 ik 分词行为——后者需真 ES 集成测试。
+
+        acl_groups 必填（审视 B2），与生产契约一致。
+        """
+        allowed = set(acl_groups)
+        scored: list[tuple[str, str, float]] = []
+        for d in self._docs.values():
+            if tenant_id is not None and d.tenant_id != tenant_id:
+                continue
+            if max_classification is not None and d.classification > max_classification:
+                continue
+            if not (set(d.acl_groups) & allowed):
+                continue  # 无交集不可见（含空组 fail-closed）
+            if phrase and phrase in d.text:
+                # 子串命中得分 1.0（精确匹配不分级，与 BM25 词重叠打分不同）
+                scored.append((d.chunk_id, d.doc_id, 1.0))
         return scored[:size]
 
 

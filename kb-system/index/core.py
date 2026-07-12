@@ -28,7 +28,6 @@ from index.embedder import Embedder
 from index.es_store import EsChunk, FullTextStore
 from index.milvus_store import VectorRow, VectorStore
 from ingest.models import Chunk, Document
-from parse.core import _ext_from_mime  # noqa: F401  (保留：未来按 ext 定制索引可用)
 from parse.storage import ParsedStorage
 
 logger = logging.getLogger(__name__)
@@ -195,11 +194,21 @@ def refresh_acl_one(
     progress B1：acl_groups 是易变字段，赋权同步 / 权限撤销（M5 <5s）只需更新 ES 此字段。
     Milvus 不存 acl_groups（易变字段不进向量库，红线2），故无需触碰。
     返回是否执行了刷新（doc 存在且 is_current）。
+
+    同步后 bump doc.acl_version：第 3 层 AclChecker 缓存键含 acl_version（authz/core.py），
+    bump 即失效——保持"ES acl_groups 刷新 ↔ PG 缓存失效"的不变量（审视 C3）。
+
+    顺序（审视 N2）：先 bump PG acl_version，后写 ES。PG 是事务边界——ES 写失败时 runner
+    rollback 回滚 PG 的 version bump，ES 未写→两者都不变→下轮可重试。原顺序（先 ES 后 PG）
+    在 PG 改抛异常时 rollback 只回滚 PG，ES 已写不可回滚→ES/PG 不一致无自愈。
     """
     doc = session.get(Document, doc_id)
     if doc is None or not doc.is_current:
         return False
-    fulltext_store.update_acl_by_doc(str(doc_id), list(doc.acl_groups or []))
+    acl_groups = list(doc.acl_groups or [])
+    new_version = (doc.acl_version or 0) + 1
+    doc.acl_version = new_version  # 先改 PG（随 runner commit 落库；ES 失败时 rollback）
+    fulltext_store.update_acl_by_doc(str(doc_id), acl_groups)  # 后写 ES（不可回滚）
     return True
 
 

@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     # ── LiteLLM（office_synth 连接器用 chat-cheap）──────────────────
     litellm_master_key: str = "sk-internal-change-me"
     litellm_base_url: str = "http://litellm:4000"
+    # 生成层 LLM max_tokens（审视 rev2：GLM-5.2 是推理模型，小 max_tokens 正文为空；
+    # 默认 1024，经环境变量 GEN_MAX_TOKENS 可调）
+    gen_max_tokens: int = 1024
 
     # ── 应用 ────────────────────────────────────────────────────────
     app_env: str = "dev"

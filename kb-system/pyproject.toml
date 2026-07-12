@@ -46,6 +46,14 @@ office = [
 parse = [
     "pymupdf>=1.24",
 ]
+# M4 eval 门禁依赖（faithfulness/answer_relevancy LLM judge + golden 自动生成）。
+# 不进主 dependencies——重依赖（ragas 拉 datasets/langchain 等），eval 脚本按需装：
+#   pip install -e ".[eval]"
+# 缺失时 eval/faithfulness.py 与 _build_golden.py graceful skip（import 守卫）。
+eval = [
+    "ragas>=0.1",
+    "deepeval>=1.4",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -73,7 +81,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.ruff.lint.isort]
-known-first-party = ["chunk", "clean", "ingest", "parse", "index", "retrieval", "authz", "eval"]
+known-first-party = ["chunk", "clean", "ingest", "parse", "index", "retrieval", "authz", "eval", "gen"]
 
 # ───────────────────────────── pytest ─────────────────────────────
 [tool.pytest.ini_options]

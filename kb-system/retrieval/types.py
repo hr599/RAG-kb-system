@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 
 @dataclass
 class Hit:
-    """单引擎召回的一条命中。score 是该引擎原生分（BM25 分 / 向量内积），仅用于同引擎内排序。"""
+    """单引擎召回的一条命中。
+
+    ⚠ score 语义：该引擎的**原生分**（BM25 _score / 向量内积 distance），量纲因引擎而异、
+    不可跨引擎比较。RRF（fusion.py）只用 rank 不用此分。仅用于同引擎内排序（审视 C10）。
+    """
 
     chunk_id: str
     doc_id: str
@@ -31,11 +35,15 @@ class FusedHit:
 
 @dataclass
 class RetrievedChunk:
-    """最终交付单元：命中 child 的文本 + 回填的 parent 上下文（供生成层编号引用）。"""
+    """最终交付单元：命中 child 的文本 + 回填的 parent 上下文（供生成层编号引用）。
+
+    ⚠ score 语义：**rerank 分**（bge-reranker-v2-m3 输出，0–1 范围），与 Hit.score（原生分）
+    同名不同义——rerank 分可跨候选比较、可设阈值（rerank_min_score），原生分不可（审视 C10）。
+    """
 
     chunk_id: str
     doc_id: str
-    score: float  # rerank 分
+    score: float  # rerank 分（非 BM25/内积原生分）
     chunk_type: str
     text: str
     parent_text: str = ""

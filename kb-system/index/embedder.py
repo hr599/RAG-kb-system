@@ -14,8 +14,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +55,14 @@ class TEIEmbedder:
         self._sparse = enable_sparse
         self._dim = dim
         self._timeout = timeout
+        self._client: httpx.Client | None = None  # 懒加载复用连接池（审视 C7）
+
+    def _c(self):  # type: ignore[no-untyped-def]
+        import httpx
+
+        if self._client is None:
+            self._client = httpx.Client(timeout=self._timeout)
+        return self._client
 
     @classmethod
     def from_settings(cls, settings) -> TEIEmbedder:  # type: ignore[no-untyped-def]
@@ -64,16 +76,14 @@ class TEIEmbedder:
     def embed(self, texts: list[str]) -> list[Embedding]:
         if not texts:
             return []
-        import httpx
-
         out: list[Embedding] = []
-        with httpx.Client(timeout=self._timeout) as client:
-            for start in range(0, len(texts), self._batch):
-                batch = texts[start : start + self._batch]
-                dense = self._embed_dense(client, batch)
-                sparse = self._embed_sparse(client, batch) if self._sparse else [{}] * len(batch)
-                for d, s in zip(dense, sparse, strict=True):
-                    out.append(Embedding(dense=d, sparse=s))
+        client = self._c()
+        for start in range(0, len(texts), self._batch):
+            batch = texts[start : start + self._batch]
+            dense = self._embed_dense(client, batch)
+            sparse = self._embed_sparse(client, batch) if self._sparse else [{}] * len(batch)
+            for d, s in zip(dense, sparse, strict=True):
+                out.append(Embedding(dense=d, sparse=s))
         return out
 
     @staticmethod
@@ -101,10 +111,26 @@ class TEIEmbedder:
         return result
 
 
+def _l2_normalize(vec: list[float], dim: int) -> list[float]:
+    """L2 归一纯函数（审视 M3）：vec 归一到单位范数；全零时兜底为均匀单位向量。
+
+    抽成模块级纯函数以便单测直接喂全零向量验证兜底分支（原内联逻辑的兜底不可达——
+    哈希字节是整数，h[i]/127.5-1.0 永不为 0，norm 恒 > 0，同 session 测试走不到 else）。
+    """
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm > 0:
+        return [x / norm for x in vec]
+    # 全零兜底：均匀分布的单位向量（范数 = sqrt(dim * (1/dim)) = 1）
+    uniform = 1.0 / math.sqrt(dim)
+    return [uniform] * dim
+
+
 class FakeEmbedder:
     """单测 embedder：由文本哈希派生确定性 dense + sparse，零网络。
 
     相同文本 → 相同向量（供对账/幂等测试）；不同文本 → 极大概率不同。
+    dense 做 L2 归一（审视 B3）：对齐生产 TEIEmbedder 的 normalize=True，使 IP≈cos，
+    单测中依赖 dense 分绝对值的断言才可信。原实现只把元素压到 [-1,1] 未归一，与生产偏离。
     """
 
     def __init__(self, dim: int = 1024, enable_sparse: bool = True) -> None:
@@ -115,13 +141,19 @@ class FakeEmbedder:
         out: list[Embedding] = []
         for t in texts:
             h = hashlib.sha256(t.encode("utf-8")).digest()
-            # 由哈希字节铺满 dim 维，归一到 [-1,1]
+            # 由哈希字节铺满 dim 维，映射到 [-1,1]
             dense = [((h[i % len(h)] / 127.5) - 1.0) for i in range(self._dim)]
+            # L2 归一（审视 B3/M3）：对齐生产 normalize=True，使 IP≈cos
+            dense = _l2_normalize(dense, self._dim)
             sparse: dict[int, float] = {}
             if self._sparse:
                 for i in range(0, min(len(h), 16), 2):
                     tok = (h[i] << 8) | h[i + 1]
-                    sparse[tok] = round(h[i] / 255.0, 4) or 0.001
+                    # 守卫 0 权重（审视 B3）：原 `round(...) or 0.001` 把合法 0 篡改为 0.001，
+                    # 改变 sparse 结构；0 权重的 token 不插入。
+                    w = round(h[i] / 255.0, 4)
+                    if w > 0:
+                        sparse[tok] = w
             out.append(Embedding(dense=dense, sparse=sparse))
         return out
 

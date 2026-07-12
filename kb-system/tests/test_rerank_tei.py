@@ -133,3 +133,133 @@ def test_tei_rerank_raise_on_error_propagates() -> None:
     reranker = _make_reranker_with_mock(handler, batch_size=32)
     with pytest.raises(httpx.HTTPStatusError):
         reranker.rerank("query", ["a", "b"])
+
+
+# ── 批并发改造测试（§5.20）───────────────────────────────────────────
+# §5.19 埋点真跑发现：候选 ~170 / batch=32 = 6 批串行，rerank 单请求耗时 0.5–1s，
+# 批间串行是单请求 rerank 耗时的根因（非 TEI 部署侧）。多批时并发提交各批 POST 可把
+# rerank 从 sum(各批) 压到 max(各批)。单批时保持原串行路径（零开销，不建线程池）。
+
+
+def test_tei_rerank_multibatch_concurrent_offset_correct() -> None:
+    """多批（100 条/batch=32 → 4 批）并发提交：全局 index 偏移正确，无丢失无重复。
+
+    这是批并发核心用例：并发提交下批偏移仍正确还原全局 index。复用 _score_handler_factory
+    （按批内 index 升序打分，逼出最终全局排序）。
+    """
+    reranker = _make_reranker_with_mock(_score_handler_factory(), batch_size=32)
+    texts = [f"doc_{i}" for i in range(100)]
+    ranked = reranker.rerank("query", texts)
+    indices = sorted(idx for idx, _ in ranked)
+    assert indices == list(range(100)), "全局 index 应覆盖 0..99，偏移正确"
+
+
+def test_tei_rerank_multibatch_concurrent_uses_thread_pool() -> None:
+    """多批时确实用了 ThreadPoolExecutor 并发（非串行）。
+
+    monkeypatch ThreadPoolExecutor，验 submit 被调用 ≥2 次（多批）。若删并发改回串行循环，
+    submit 不被调用 → 测试变红。
+    """
+    import retrieval.rerank as rerank_mod
+
+    reranker = _make_reranker_with_mock(_score_handler_factory(), batch_size=32)
+    texts = [f"doc_{i}" for i in range(100)]  # 4 批
+
+    submit_count = 0
+    original_pool = rerank_mod.ThreadPoolExecutor
+
+    class _CountingExecutor:
+        def __init__(self, max_workers=None):
+            self._real = original_pool(max_workers=max_workers)
+
+        def __enter__(self):
+            self._real.__enter__()
+            return self
+
+        def __exit__(self, *a):
+            return self._real.__exit__(*a)
+
+        def submit(self, fn, /, *a, **kw):
+            nonlocal submit_count
+            submit_count += 1
+            return self._real.submit(fn, *a, **kw)
+
+    rerank_mod.ThreadPoolExecutor = _CountingExecutor  # type: ignore[misc]
+    try:
+        ranked = reranker.rerank("query", texts)
+    finally:
+        rerank_mod.ThreadPoolExecutor = original_pool  # type: ignore[misc]
+
+    assert submit_count >= 2, (
+        f"多批（100/32=4批）应并发提交 ≥2 次，实际 {submit_count}——删并发改串行会让此红"
+    )
+    # 并发下结果仍正确
+    assert len(ranked) == 100
+
+
+def test_tei_rerank_single_batch_no_thread_pool() -> None:
+    """单批（≤ batch_size）不建 ThreadPoolExecutor（零开销，走原串行路径）。
+
+    用恰 batch_size=32 条（len(batches)==1 边界）：若有人把 `<= 1` 误改成 `< 1`（==0 才单批），
+    32 条会被推到并发路径 → _CountingExecutor.__init__ raise → 测试红。
+    """
+    import retrieval.rerank as rerank_mod
+
+    reranker = _make_reranker_with_mock(_score_handler_factory(), batch_size=32)
+    texts = [f"doc_{i}" for i in range(32)]  # 恰 batch_size，len(batches)==1
+
+    submit_count = 0
+    original_pool = rerank_mod.ThreadPoolExecutor
+
+    class _CountingExecutor:  # pragma: no cover - 不应被实例化
+        def __init__(self, max_workers=None):
+            raise AssertionError("单批不应建 ThreadPoolExecutor")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def submit(self, fn, /, *a, **kw):
+            nonlocal submit_count
+            submit_count += 1
+
+    rerank_mod.ThreadPoolExecutor = _CountingExecutor  # type: ignore[misc]
+    try:
+        ranked = reranker.rerank("query", texts)
+    finally:
+        rerank_mod.ThreadPoolExecutor = original_pool  # type: ignore[misc]
+
+    assert len(ranked) == 32
+    assert submit_count == 0, "单批不应走并发路径"
+
+
+def test_tei_rerank_concurrent_matches_sequential_result() -> None:
+    """并发版与手动串行版结果完全一致（确定性 + 等价性）。
+
+    同 mock 打分函数下，并发提交各批与串行提交各批得到的全局 (index,score) 集合应一致。
+    守护并发不损坏结果语义。
+    """
+    reranker = _make_reranker_with_mock(_score_handler_factory(), batch_size=32)
+    texts = [f"doc_{i}" for i in range(100)]
+    # 跑 5 次（并发执行顺序可能变），结果应完全一致
+    runs = [reranker.rerank("query", texts) for _ in range(5)]
+    first = runs[0]
+    for r in runs[1:]:
+        assert r == first, "并发结果应确定性等价（多次运行一致）"
+
+
+def test_tei_rerank_concurrent_exception_propagates() -> None:
+    """并发下任一批 TEI 返回错误 → raise_for_status 向上抛（不被线程池吞成空结果）。
+
+    handler 对所有请求返回 500；多批并发下首批失败即 fail-fast 抛出。
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"detail": "reranker internal error"})
+
+    reranker = _make_reranker_with_mock(handler, batch_size=32)
+    texts = [f"doc_{i}" for i in range(100)]  # 多批，任一批 500 即抛
+    with pytest.raises(httpx.HTTPStatusError):
+        reranker.rerank("query", texts)

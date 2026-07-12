@@ -182,6 +182,11 @@ class _Components:
 
         self.generator = LiteLLMGenerator.from_settings(settings)
         self.nli_judge = None  # NLI 二级校验暂关（Phase 2a 先只做重叠一级；真跑可接 chat-cheap）
+        # Phase 2f：HyDE 组件（复用 chat-main generator 包装）。use_hyde 默认 False，
+        # 仅在 cfg.use_hyde=True 时触发二次检索——构造 generator 无副作用（懒加载连接）。
+        from retrieval.hyde import LiteLLMHydeGenerator
+
+        self.hyde_generator = LiteLLMHydeGenerator(self.generator)
         self._ready = True
 
 
@@ -200,6 +205,9 @@ def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
         top_k=req.top_k,
         rerank_min_score=_components.cfg.rerank_min_score,
         use_grep=req.use_grep,
+        # Phase 2f：HyDE 默认 False（保守，对齐 use_grep 策略）。端点层不暴露开关——
+        # HyDE 触发条件（首轮 refused）由 retrieve 内部判定，开启只改 cfg.use_hyde 即可。
+        use_hyde=False,
     )
     session = _components.session_local()
     try:
@@ -215,6 +223,7 @@ def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
             user=user,
             query=req.query,
             cfg=cfg,
+            hyde_generator=getattr(_components, "hyde_generator", None),
         )
         return RetrieveResponse(
             hits=[RetrievedChunkOut(**vars(h)) for h in result.hits],
@@ -325,6 +334,7 @@ def _retrieve_for_chat(req: ChatRequest, session):  # type: ignore[no-untyped-de
         top_k=req.top_k,
         rerank_min_score=_components.cfg.rerank_min_score,
         use_grep="auto",  # /chat 默认 auto（编号类查询经 grep 增强召回）
+        use_hyde=False,  # Phase 2f：保守默认 off（触发条件由 retrieve 内部 refused 判定）
     )
     user = load_user(session, req.user_id)
     return retrieve(
@@ -338,6 +348,8 @@ def _retrieve_for_chat(req: ChatRequest, session):  # type: ignore[no-untyped-de
         user=user,
         query=req.query,
         cfg=cfg,
+        # getattr 兜底：测试用 _FakeComponents 替身可能无此属性（use_hyde=False 时不触发）
+        hyde_generator=getattr(_components, "hyde_generator", None),
     )
 
 

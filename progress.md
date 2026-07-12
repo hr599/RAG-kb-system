@@ -4,7 +4,7 @@
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
 | 更新日期 | 2026-07-12 |
-| 当前阶段 | **M4 Phase 2d p95 压测 + 双引擎并行**（§5.19）：Phase 2c SSE 流式（§5.18）后，趁全栈在跑做 p95 硬指标。①轻量压测脚本 `eval/load_test.py`（httpx+asyncio+statistics，零新依赖）出串行 baseline；②core.py 三路检索（embed/bm25/grep/dense）从顺序改 ThreadPoolExecutor 并行（设计 §5.7 本要求，原是技术债），retrieve 签名不变；③A/B 真跑对比。**单请求 p95 794→626ms（-21%）**，并发 10+ 提升收窄（TEI embed+rerank 是瓶颈，非检索）。自审**三轮循环收敛**（I1 percentile 线性插值+max 兜底 → I2 并行路径 monkeypatch 验证 → Y1 docstring 纠正 → 收敛）。499 passed。下一站：查询理解 / 真跑标注 300 golden / TEI 并发优化 |
+| 当前阶段 | **M4 Phase 2g 300 golden 骨架 + grep_smoke 真标**（§5.22）：M4 Phase 2 收尾三项全部交付（TEI 优化 §5.20 / HyDE §5.21 / golden §5.22）。本轮补 `_build_golden.py` 真跑逻辑（sample_stratified 分层抽样 + write_candidates + 可注入 qa_generator/manifest/content_reader，RAGAS 真跑留 NotImplementedError 接入点）；趁全栈在线给 grep_smoke 5 条补真实 gold（BERT/UTF-8/docker-compose/MPa/UUID，来自 ES phrase 搜索，原骨架 ERR-4021 等在语料中不存在）。ACL 维度核验：gold 标注用 u_admin，run_eval 评估也用 u_admin，权限一致无 recall 虚低。自审一轮聚焦 review（3 nit 全修）。531 passed。下一站：M5 前置（R1 ACL 双真值源 / R2 缓存无淘汰 / R6 clearance 生产降级）/ Milvus dense 索引调优 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -82,7 +82,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🟢 **双写达成 / 对账单次零差** | ✅ 全量 chunking（319k）+ dedup（20,265 dup）+ 全量 embedding 双写 Milvus/ES + 对账 **PG=Milvus=ES=260,972 一致**（§5.10）。⚠ 「连续 3 天零差异」需 job 化定时跑（单次已过）；p95<300ms 属 M4 混合检索基准（本轮仅冒烟：dense 单查 338ms 冷、BM25 命中相关）。见 §5.10 |
-| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **Phase 2d p95 压测 + 双引擎并行** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat（§5.14）；Phase 2b grep 路由 + eval 门禁（§5.16）；整体审视补强（§5.17）；Phase 2c SSE 流式 /chat/stream（§5.18）；**Phase 2d p95 压测 + 三路检索并行**（单请求 p95 794→626ms -21%，TEI 是瓶颈，§5.19）。自审五轮+三轮+两轮+三轮循环收敛。499 passed。查询理解/300 golden/TEI 并发优化属后续 |
+| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **Phase 2g golden 骨架** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat（§5.14）；Phase 2b grep 路由 + eval 门禁（§5.16）；整体审视补强（§5.17）；Phase 2c SSE 流式 /chat/stream（§5.18）；Phase 2d p95 压测 + 三路检索并行（§5.19）；Phase 2e TEI 并发优化（§5.20）；Phase 2f 单轮 HyDE 骨架（§5.21）；**Phase 2g golden 骨架 + grep_smoke 真标**（§5.22）。**M4 Phase 2 三项收尾全部交付**。自审五轮+三轮+两轮+三轮+两轮+两轮+一轮循环收敛。531 passed。M4 剩余价值验收（HyDE 语义/300 golden 达标证据/Milvus dense 调优）属后续 |
 | M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
 | M7 影子达标 | W13 | 私有栈 ≥ 云基线 90% | ⬜ 未开始 | 课题可简化 |
@@ -845,6 +845,184 @@ ruff check 全过；改过文件 ruff format 全过；**`python -m pytest` = 499
 - TEI 并发优化（批处理/缓存/更大显存——并发场景 p95 瓶颈在 TEI 非检索）
 
 **下一步**：M4 Phase 2d p95 + 并行就位（经三轮循环收敛）——可做查询理解（HyDE）/ 真跑标注 300 golden / TEI 并发优化。
+
+---
+
+## §5.20 M4 Phase 2e：TEI 并发优化 + 分阶段埋点（2026-07-12）
+
+§5.19 收尾时把"TEI 并发优化"列为下一站，前提假设是"TEI embed+rerank 是并发瓶颈"。本轮趁全栈在跑（8 服务 healthy）做这件事，**分阶段埋点先定位真瓶颈**，再做 rerank 批并发改造，**诚实压测对比**。关键收获是**纠正了假设**——单请求瓶颈不是 TEI embed，而是 Milvus dense + rerank 批间串行。
+
+### 三步
+
+#### ① 分阶段耗时埋点（core.py）
+- `RetrieveResult` 加 `timings: dict[str, float]` 字段（perf_counter 差），retrieve() 内 embed/bm25/grep/dense/acl/rerank 各阶段计时。
+- 设计意图：load_test/调试能看"单请求瓶颈到底在哪"，而非只有端到端 p95 黑盒。
+- TDD：`test_retrieval_timing.py` 4 测试（成功/拒答/grep/rerank 四场景验关键字段填充）。
+
+#### ② 真跑埋点定位瓶颈（关键发现：纠正假设）
+全栈在线真跑 3 个 query（u_finance_mgr），各阶段耗时（排序）：
+
+| query | wall | dense | bm25 | embed | rerank | acl |
+|---|---|---|---|---|---|---|
+| 控股参股 | 7513ms | **3546** | 1856 | 1169 | 777 | 332 |
+| 营收增长 | 2831ms | 728 | 211 | 81 | 1028 | 206 |
+| 风险因素 | 2544ms | 754 | 148 | 58 | 519 | 363 |
+
+- **Milvus dense 是头号瓶颈**（非 TEI）——冷查询 dense 3546ms，TEI embed 单条 query 仅 58-81ms（warm）。
+- **rerank 批间串行**：候选 ~170 / batch=32 = 6 批串行，rerank 519-1028ms。批并发有空间（6→1）。
+- **embed 检索路径无并发空间**：`embed([query])` 单条单批。embedder 批并发只对离线入库（319k）有用，不影响检索 p95，故 **embedder 不改**。
+
+#### ③ rerank 批并发改造（rerank.py）
+- `_rerank_batch()` 抽出单批 POST 逻辑（一处真相源）；`rerank()` 单批（≤batch_size）走串行零开销、多批 ThreadPoolExecutor 并发提交（max_workers=min(批数,8)）。
+- 签名不变；ThreadPoolExecutor 模块级 import（对齐 core.py 风格，便于测试 monkeypatch）。
+- TDD：`test_rerank_tei.py` +5（多批偏移正确/用线程池/单批不用线程池恰=batch_size/并发结果等价/异常传播）。
+- **httpx.Client 线程安全**已确认（encode/httpx Discussion #1633：Client 设计为线程安全，连接池可共享；每次 post 独立无状态请求）。
+
+### 真跑 A/B 对比（诚实结论）
+
+**rerank 阶段层面**（单 query 探查，串行 vs 并发，3 次取中位）：
+
+| query | cand | rerank 串行 | rerank 并发 | 降幅 |
+|---|---|---|---|---|
+| 控股参股 | 184 | 777ms | 389ms | **-50%** |
+| 营收增长 | 171 | 1028ms | 617ms | **-40%** |
+| 风险因素 | 163 | 519ms | 238ms | **-54%** |
+
+→ rerank 阶段降幅 40-54%，符合预期（6 批串行→并发，sum 压到 max）。
+
+**端到端 p95 层面**（同会话同负载 A/B，reqs=60，u_admin，28 query 循环）：
+
+| 并发 | baseline p95（串行 rerank） | 改造后 p95（并发 rerank） | 变化 |
+|---|---|---|---|
+| c=1 | 706ms | 716ms | ≈持平（波动） |
+| c=5 | 977ms | 1050ms | ≈持平（波动） |
+| c=10 | 1942ms | 1887ms | -3%（波动内） |
+
+→ **端到端 p95 改善有限（±波动内）**。诚实归因：① rerank 只占 wall 的 ~15-20%（dense/bm25 更大），rerank 降 50% → wall 只降 ~7-10%，被测量噪声淹没；② 并发下 TEI 是瓶颈（多请求 rerank 批同时打 TEI 排队，抵消单请求内批并发收益）；③ smoke 查询（BM25 强信号）部分候选 <32 → 单批 → 根本没走并发路径。
+
+**结论**：批并发改造是对的（单请求 rerank 确实变快、结果不变、有测试覆盖），但不应夸大端到端 p95 收益。真正的单请求瓶颈是 **Milvus dense**（3546ms 冷查询），属 index 模块索引参数/部署调参范畴（HNSW ef/M 参数、Milvus resource group），非本轮 TEI 优化范围。
+
+### ACL 安全复核
+埋点 + rerank 批并发是纯性能改造，三层 ACL + B2 兜底（core.py 第 3 层 checker.check 过滤）一行未动；rerank 在 ACL 过滤之后执行（输入是已授权 authorized 列表），不可能绕过 ACL。timings 仅含秒数数值，无敏感信息。
+
+### 自审：两轮循环收敛
+- **第 1 轮**：无 🔴blocking；2 🟡important（timings 测试缺 acl 阶段断言 / 缺恰=batch_size 单批不走线程池边界测试）+ 3 🟢nit，全部当场修。
+- **第 2 轮**（查修复副作用）：无 🔴/🟡/🟢 新问题。拒答早返回的 timings 顺序逐行核实（acl 在 return 前 line 204 赋值），508 passed 实测确认。
+- 收敛条件达成（§2.2：循环到某轮无 🟡）。
+
+### 最终验证
+ruff check 全过；**`python -m pytest` = 508 passed**（基线 499 + Phase 2e 新增 9：timing 4 + rerank 并发 5）。
+
+**未做（边界）**：
+- Milvus dense 冷查询慢（3546ms）的索引参数调优——属 deploy/index 范畴，非 TEI 优化。
+- TEI 部署侧并发优化（显存/worker/max_client_batch_size）——属 deploy，不改 compose 核心配置。
+- locust 峰值压测（留后续）。
+
+**下一步**：查询理解（HyDE 单轮骨架）/ 300 golden 真跑骨架 / Milvus dense 索引调优（择一）。
+
+---
+
+## §5.21 M4 Phase 2f：单轮 HyDE 查询理解骨架（2026-07-12）
+
+§5.20 TEI 优化后推进 M4 Phase 2 收尾第二项：查询理解 HyDE（Hypothetical Document Embeddings）。设计意图（retrieval/README.md §5.2 + config retrieval_hyde_threshold 占位）：首轮检索 rerank 低分（refused）时，用 LLM 生成"假设性文档"→ embed → 用假设向量重跑 dense 路二次检索（bm25/grep 复用首轮，假设文档对词法检索无意义）。首轮命中则不触发（省 LLM 调用）。多轮 rewrite 被会话管理阻塞，本轮**只做单轮骨架**。
+
+### 实现
+
+#### ① 新建 `retrieval/hyde.py`（纯函数 + Protocol + Fake 替身）
+- `HYDE_SYSTEM_PROMPT`：指示 LLM 生成"假设性文档段落"（文档形态，非对话回答；不要求编号引用——那是 gen/prompt 职责）。
+- `build_hyde_prompt(query)→[system,user]`：=== 分隔符界定 query（单层软防御，弱于 gen/prompt.py F3 的双重防御——F3 有 _escape XML 转义；此处 query 原样放入因假设文档需自然语言形态）。HyDE 注入面风险（query 经 LLM 生成假设文档，依赖 LLM 遵守 system 声明）在 docstring 显式标注，use_hyde 默认 False。
+- `HydeGenerator` Protocol + `FakeHydeGenerator`（确定性替身）+ `LiteLLMHydeGenerator`（包装 Generator，复用 LiteLLMGenerator）。
+
+#### ② core.py retrieve() 接入二次检索
+- `RetrieveConfig` 加 `use_hyde: bool = False`；retrieve() 签名加 `hyde_generator: HydeGenerator | None = None`（默认 None，回归安全）。
+- 把"RRF→ACL→rerank→attach→返回"抽成内部闭包 `_tail(fused_list, timings_prefix="")`，首轮和 HyDE 二次都调它。
+- HyDE 触发逻辑：首轮 `_tail(fused)` 后，若 `result.refused and cfg.use_hyde and hyde_generator` → 生成假设文档 → embed → 重跑 dense（bm25/grep 复用首轮 rankings）→ `_tail(fused2, timings_prefix="pass2_")`。
+
+#### ③ 端点层接入（main.py）
+- `_Components.ensure()` 加 `self.hyde_generator = LiteLLMHydeGenerator(self.generator)`（复用 chat-main 客户端）。
+- `_run_retrieve` / `_retrieve_for_chat` 传 hyde_generator（getattr 兜底，兼容测试 FakeComponents）+ `use_hyde=False`（保守默认，对齐 use_grep 策略）。
+
+### ACL 安全（红线2，核心关注点）
+HyDE 二次检索**完整走三层 ACL**：
+- 二次 `_dense(hypo_vec)` 传 `scope.tenant_id` + `scope.max_classification`（第 1 层）
+- bm25/grep 复用首轮（第 2 层 acl_groups 已在首次 _bm25/_grep 内过滤）
+- `fused2` 进 `_tail` → `checker.check` 第 3 层逐条过滤（core.py:212）
+- **越权用户 HyDE 二次检索仍 0 泄漏**（test_hyde_respects_acl_on_second_pass 验 u_rd 查 finance → 二次检索后 hits=[]）。
+
+### 自审：两轮循环收敛
+
+**第 1 轮**（无 🔴blocking 前）发现 2 🔴 + 3 🟡 + 1 🟢，全部当场修：
+- 🔴B1：HyDE LLM 失败（GeneratorError/httpx）冒泡成 500，而非降级拒答——违反 §5.6 降级哲学。修：HyDE 段包 try/except Exception，吞异常 log warning 后沿用首轮 refused（不冒泡 500）。
+- 🔴B2：空假设文档（LLM 返回空白）进 embed 无防御。修：`if not hypo_doc.strip(): log + return result` 守卫。
+- 🟡I1：_tail 闭包复用同一 timings dict，二次覆盖首轮 acl/rerank 值（perf 观测失真）。修：`_tail` 加 `timings_prefix` 参数，二次用 `pass2_` 前缀（pass2_acl/pass2_rerank），首轮值保留。
+- 🟡I2：build_hyde_prompt 防注入测试恒真断言（`"===" in content` 对任何输入为真）+ 注释声称"对齐 F3 双重防御"实为单层。修：测试改用 `endswith(_QUERY_END)` 结构验证；docstring 改"单层软防御，弱于 F3"。
+- 🟢N1：`HIDE_SYSTEM_PROMPT` 拼写错误 → `HYDE_SYSTEM_PROMPT`（4 处同步）。
+
+**第 2 轮**（查修复副作用）：无 🔴/🟡 新问题。逐项确认：B1 except Exception 口径（项目既有分层约定：检索层宽 Exception + 生成层精确元组，首轮 _tail 在 try 外已验证无 bug，吞编程 bug 概率极低，exc_info 已记日志——🟢nit 存疑，可后续收窄但不阻塞）；B2 空判位置（generate 抛 GeneratorError 不返回 None，strip 安全）；I1 测试断言覆盖两分支（早返回 refused + 正常）；ACL 降级安全（异常时 result 指向首轮值，二次未授权命中不泄漏）。
+
+### 最终验证
+ruff check 全过；**`python -m pytest` = 525 passed**（基线 508 + Phase 2f 新增 17：hyde 8 + retrieval_hyde 9）。
+
+真跑验证 `_components.ensure()` 成功构造 LiteLLMHydeGenerator（包装 LiteLLMGenerator）。
+
+**未做（边界）**：
+- HyDE 价值验收（需语义型 golden + 真跑，依赖任务② 300 golden）。
+- 多轮 rewrite（被会话管理阻塞，需先建 conversation/history 存储）。
+- B1 except 收窄为精确元组（与生成路径口径统一，🟢nit 存疑，use_hyde 默认 False 不触发，留后续）。
+- HyDE 真跑 p95 评估（use_hyde 开启后 refused 场景会多一次同步 LLM 调用，p95 可能 +1-3s，开启前应评估）。
+
+**下一步**：300 golden 真跑骨架（任务②）/ Milvus dense 索引调优（§5.20 发现的单请求瓶颈）。
+
+---
+
+## §5.22 M4 Phase 2g：300 golden 真跑骨架 + grep_smoke gold 标注（2026-07-12）
+
+§5.21 HyDE 后推进 M4 Phase 2 收尾第三项：300 golden 真跑骨架。两项：① 补 `_build_golden.py` 的真跑逻辑（原是纯占位）；② 给 grep_smoke 补真实 gold。300 全量标注是周级人工工作（ANNOTATION_GUIDE.md 流程），本轮只做代码侧骨架 + grep 专项 5 条真标。
+
+### ① 补 _build_golden.py 真跑逻辑
+
+原 `build_candidates()` 是纯占位（只 import TestsetGenerator 不用，return 0）。本轮重构为可测架构：
+- `sample_stratified(manifest, total, seed)→{source: n}`：按 `_SOURCE_RATIO`（cninfo 0.40 / arxiv 0.25 / github 0.25 / office_synth 0.10）分层抽样配额，某源不足截断。纯函数可离线测。
+- `write_candidates(candidates, out)→int`：写 jsonl（schema 对齐 ANNOTATION_GUIDE：qid/query/gold_doc_ids/gold_chunk_ids/source/type）。
+- `build_candidates()` 加可注入参数 `qa_generator`（默认走 RAGAS TestsetGenerator，ragas 未装 graceful 返回 -1）/ `manifest`（默认 PG 读，留接入点）/ `content_reader`（默认 MinIO 读，留接入点）。测试用 mock 验管线连通，RAGAS 真跑逻辑保留 NotImplementedError 接入点。
+
+**架构决策**：分层抽样 + 文档读取 + 输出是纯函数（可离线 TDD）；RAGAS 生成是可注入回调（隔离重依赖）。这样纯逻辑可测、RAGAS 真跑逻辑可隔离（ragas 在 `[eval]` 可选组，当前未装）。
+
+### ② grep_smoke gold 真标（5 条）
+
+原 grep_smoke 5 条是骨架（ERR-4021/transformers.AutoModelForCausalLM/max_model_len/RTX4050/IPv6），gold 全空且**在真实语料中不存在**（真跑 ES phrase 搜索确认 0 命中）。本轮趁全栈在线，从真实索引抽取存在的标识符替换并标注：
+
+| qid | query | type | gold chunks | 来源 |
+|---|---|---|---|---|
+| grep-001 | BERT | code-identifier | 3 | cninfo+arxiv |
+| grep-002 | UTF-8 | alphanumeric-code | 10 | github 为主 |
+| grep-003 | docker-compose | code-identifier | 5 | github |
+| grep-004 | MPa | alphanumeric-code | 10 | cninfo |
+| grep-005 | UUID | code-identifier | 1 | github |
+
+gold 来自真跑 ES `search_phrase`（与 retrieve() grep 路径同口径）。`source: null` 因 gold 跨多源（与 smoke.jsonl 单源不同）。
+
+### ACL 维度确认（review 核验）
+grep_smoke 的 gold 用 u_admin（全权限）标注。run_eval 真跑也用 u_admin（`run_eval.py:_admin_user()` 全组 + clearance=2，文件头注释"用高权限隔离检索质量与 ACL"）。**标注权限与评估权限一致**，无 recall 虚低风险。gold 里的越权 chunk（如 grp_finance）对 u_admin 可见，自洽。
+
+### 自审：一轮聚焦 review
+聚焦 review（读 3 核心文件 + 核 3 风险点）：**无 🔴blocking / 无 🟡important**，3 🟢nit 全修：
+- 🟢grep_smoke 补 `source` 字段（统一 schema，填 null 表跨源）。
+- 🟢sample_stratified docstring 标注配额舍入误差（±2，round 独立舍入求和可能 != total，对 600→300 流程可忽略）。
+- 🟢seed 参数 docstring 说明（当前占位未生效，配额计算确定性，留未来随机选 doc 复现用）。
+
+### 最终验证
+ruff check 全过；**`python -m pytest` = 531 passed**（基线 525 + Phase 2g 新增 6：build_golden）。
+
+grep_smoke gold 经 `_load_golden` 解析验证（5 条全有 gold，格式正确）。
+
+**未做（边界）**：
+- 300 全量 golden 人工标注（周级，ANNOTATION_GUIDE.md 流程，本轮只补代码骨架 + grep 5 条）。
+- RAGAS TestsetGenerator 真跑（需 `pip install -e ".[eval]"` 装 ragas + 连 LiteLLM，留 NotImplementedError 接入点）。
+- PG/MinIO 读取真跑（_load_manifest_from_pg / _load_content_from_minio 留接入点）。
+- size=10 截断的 gold（UTF-8/MPa 各 10 命中）可能不完整——smoke 集可接受的近似（标注"size=10 可能截断"）。
+
+**M4 Phase 2 收尾完成**：三项（TEI 优化 §5.20 / HyDE §5.21 / golden §5.22）全部交付。M4 Phase 2 剩余的"价值验收"（HyDE 语义提升、300 golden 达标证据、Milvus dense 索引调优）属后续。可进 M5 前置（R1 ACL 双真值源 / R2 缓存无淘汰 / R6 clearance 生产降级）。
 
 ---
 

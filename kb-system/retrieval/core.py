@@ -17,8 +17,10 @@ coarse_scope 无 dept；B2 由第 3 层兜底。生成/grep/HyDE/rewrite 留后�
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import select
@@ -34,6 +36,9 @@ from retrieval.fusion import rrf_fuse
 from retrieval.rerank import Reranker
 from retrieval.types import Hit, RetrievedChunk
 
+if TYPE_CHECKING:
+    from retrieval.hyde import HydeGenerator
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,6 +50,7 @@ class RetrieveConfig:
     top_k: int = 8  # rerank 输出
     rerank_min_score: float = 0.3  # 低于此判拒答（仅置标志，文案在生成阶段）
     use_grep: str = "off"  # Phase 2b：grep 确定性路由（auto/off/on，见 grep_router）
+    use_hyde: bool = False  # Phase 2f：HyDE 二次检索（首轮 refused 时用假设向量重跑 dense）
 
     @classmethod
     def from_settings(cls, settings) -> RetrieveConfig:  # type: ignore[no-untyped-def]
@@ -67,6 +73,9 @@ class RetrieveResult:
     refused: bool = False  # rerank top-1 低于阈值 / 无命中
     n_candidates: int = 0  # 融合后（ACL 前）候选数
     n_acl_filtered: int = 0  # 第 3 层剔除的越权候选数（观测/调试用）
+    # 分阶段耗时（秒，perf_counter 差）。供 load_test/调试定位单请求瓶颈（§5.20）。
+    # 关键键：embed / bm25 / grep / dense / acl / rerank / attach。refused 早返回时缺尾部键。
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 def _load_chunk_meta(session: Session, chunk_ids: list[str]) -> dict[str, tuple[UUID, int]]:
@@ -100,8 +109,15 @@ def retrieve(
     user: User,
     query: str,
     cfg: RetrieveConfig | None = None,
+    hyde_generator: HydeGenerator | None = None,
 ) -> RetrieveResult:
-    """混合检索：两引擎召回 → RRF → 三层 ACL → rerank → 回填 parent。"""
+    """混合检索：两引擎召回 → RRF → 三层 ACL → rerank → 回填 parent。
+
+    Phase 2f HyDE：首轮 refused（rerank 低分/无命中）且 cfg.use_hyde 且 hyde_generator
+    提供时，用 LLM 生成假设文档 → embed → 用假设向量重跑 dense 路二次检索（bm25/grep
+    仍用原 query，复用首轮结果——假设文档对词法检索无意义）。二次检索同样走三层 ACL
+    + B2 兜底（hyde 只换 query 向量，ACL 路径完全不变，红线2）。
+    """
     cfg = cfg or RetrieveConfig()
     scope = coarse_scope(user)
 
@@ -154,97 +170,154 @@ def retrieve(
         return [Hit(c, d, s) for c, d, s in raw]
 
     rankings: dict[str, list[Hit]] = {}
+    timings: dict[str, float] = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
         # Wave 1：embed / bm25 / grep 并行（三者无数据依赖）
+        t0_embed = time.perf_counter()
         fut_embed = pool.submit(embedder.embed, [query])
+        t0_bm25 = time.perf_counter()
         fut_bm25 = pool.submit(_bm25)
+        t0_grep = time.perf_counter()
         fut_grep = pool.submit(_grep) if grep_phrase else None
 
         # embed 完成后立即提交 dense（不等 bm25/grep，让 dense 与它们尾部重叠）
         q_dense = fut_embed.result()[0].dense
+        timings["embed"] = time.perf_counter() - t0_embed
+        t0_dense = time.perf_counter()
         fut_dense = pool.submit(_dense, q_dense)
 
         # 收齐（result() 在异常时抛出，保持 fail-fast；顺序不影响结果，只填 dict）
         rankings["bm25"] = fut_bm25.result()
+        timings["bm25"] = time.perf_counter() - t0_bm25
         rankings["dense"] = fut_dense.result()
+        timings["dense"] = time.perf_counter() - t0_dense
         if fut_grep is not None:
             rankings["grep"] = fut_grep.result()
+            timings["grep"] = time.perf_counter() - t0_grep
 
     fused = rrf_fuse(rankings, k=cfg.rrf_k)
 
-    # 第 3 层兜底（闭 B2）：先过滤后截断，避免越权命中把授权项挤出 fuse_top。
-    # 区分两种截断（审视 A1）：① ACL 真剔除越权候选（truncated_by_acl）② 达 fuse_top 上限
-    # 正常 break（truncated_by_fuse_top）。原逻辑用 `authorized < fused` 判 ACL，会因正常
-    # 截断误报 truncated_by_acl=True，使 B2 越权隔离的"证据"不可靠。
-    authorized = []
-    n_acl_filtered = 0
-    hit_fuse_top = False
-    for f in fused:
-        if checker.check(session, user, f.doc_id):
-            authorized.append(f)
-            if len(authorized) >= cfg.fuse_top:
-                hit_fuse_top = True
-                break
-        else:
-            n_acl_filtered += 1
-    truncated_by_acl = n_acl_filtered > 0 and len(authorized) < cfg.fuse_top
-    truncated_by_fuse_top = hit_fuse_top
+    # RRF → ACL → rerank → attach → 返回 的尾部逻辑（抽成闭包供 HyDE 二次检索复用）。
+    # Phase 2f：bm25/grep 用原 query（首轮算好），只有 dense 路在 HyDE 二次时换假设向量。
+    # timings_prefix（审视 I1）：首轮用空前缀（键 acl/rerank），二次用 pass2_ 避免覆盖首轮值。
+    def _tail(fused_list: list, *, timings_prefix: str = "") -> RetrieveResult:  # type: ignore[no-untyped-def]
+        # 第 3 层兜底（闭 B2）：先过滤后截断，避免越权命中把授权项挤出 fuse_top。
+        # 区分两种截断（审视 A1）：① ACL 真剔除越权候选（truncated_by_acl）② 达 fuse_top 上限
+        # 正常 break（truncated_by_fuse_top）。原逻辑用 `authorized < fused` 判 ACL，会因正常
+        # 截断误报 truncated_by_acl=True，使 B2 越权隔离的"证据"不可靠。
+        t0_acl = time.perf_counter()
+        authorized = []
+        n_acl_filtered = 0
+        hit_fuse_top = False
+        for f in fused_list:
+            if checker.check(session, user, f.doc_id):
+                authorized.append(f)
+                if len(authorized) >= cfg.fuse_top:
+                    hit_fuse_top = True
+                    break
+            else:
+                n_acl_filtered += 1
+        timings[f"{timings_prefix}acl"] = time.perf_counter() - t0_acl
+        truncated_by_acl = n_acl_filtered > 0 and len(authorized) < cfg.fuse_top
+        truncated_by_fuse_top = hit_fuse_top
 
-    if not authorized:
-        # 融合有候选但全被 ACL 剔除（越权隔离）：n_candidates 如实报融合数
+        if not authorized:
+            # 融合有候选但全被 ACL 剔除（越权隔离）：n_candidates 如实报融合数
+            return RetrieveResult(
+                truncated_by_acl=truncated_by_acl,
+                truncated_by_fuse_top=truncated_by_fuse_top,
+                refused=True,
+                n_candidates=len(fused_list),
+                n_acl_filtered=n_acl_filtered,
+                timings=timings,
+            )
+
+        # 取 child 文本供 rerank（spec：rerank 用细粒度 child，回填在 rerank 之后）
+        meta = _load_chunk_meta(session, [f.chunk_id for f in authorized])
+        doc_ids = {meta[f.chunk_id][0] for f in authorized if f.chunk_id in meta}
+        docmap = _texts_for(storage, doc_ids)
+
+        cand: list[tuple[str, UUID, int, str]] = []  # (chunk_id, doc_id, seq, text)
+        for f in authorized:
+            if f.chunk_id not in meta:
+                continue
+            did, seq = meta[f.chunk_id]
+            rec = docmap.get(did, {}).get(seq)
+            text = rec.get("text", "") if rec else ""
+            cand.append((f.chunk_id, did, seq, text))
+
+        t0_rerank = time.perf_counter()
+        ranked = reranker.rerank(query, [c[3] for c in cand])[: cfg.top_k]
+        timings[f"{timings_prefix}rerank"] = time.perf_counter() - t0_rerank
+
+        hits: list[RetrievedChunk] = []
+        for idx, score in ranked:
+            cid, did, seq, text = cand[idx]
+            rec = docmap.get(did, {}).get(seq, {})
+            parent_seq = rec.get("parent_seq")
+            parent_text = ""
+            if parent_seq is not None:
+                prec = docmap.get(did, {}).get(parent_seq)
+                parent_text = prec.get("text", "") if prec else ""
+            hits.append(
+                RetrievedChunk(
+                    chunk_id=cid,
+                    doc_id=str(did),
+                    score=float(score),
+                    chunk_type=rec.get("type", "text"),
+                    text=text,
+                    parent_text=parent_text,
+                )
+            )
+
+        refused = not hits or hits[0].score < cfg.rerank_min_score
         return RetrieveResult(
+            hits=hits,
             truncated_by_acl=truncated_by_acl,
             truncated_by_fuse_top=truncated_by_fuse_top,
-            refused=True,
-            n_candidates=len(fused),
+            refused=refused,
+            n_candidates=len(fused_list),
             n_acl_filtered=n_acl_filtered,
+            timings=timings,
         )
 
-    # 取 child 文本供 rerank（spec：rerank 用细粒度 child，回填在 rerank 之后）
-    meta = _load_chunk_meta(session, [f.chunk_id for f in authorized])
-    doc_ids = {meta[f.chunk_id][0] for f in authorized if f.chunk_id in meta}
-    docmap = _texts_for(storage, doc_ids)
+    result = _tail(fused)
 
-    cand: list[tuple[str, UUID, int, str]] = []  # (chunk_id, doc_id, seq, text)
-    for f in authorized:
-        if f.chunk_id not in meta:
-            continue
-        did, seq = meta[f.chunk_id]
-        rec = docmap.get(did, {}).get(seq)
-        text = rec.get("text", "") if rec else ""
-        cand.append((f.chunk_id, did, seq, text))
+    # Phase 2f HyDE 二次检索：首轮 refused + use_hyde + hyde_generator → 用假设向量重跑 dense。
+    # bm25/grep 复用首轮结果（假设文档对词法检索无意义），仅替换 dense 路重跑 RRF。
+    # 三层 ACL 在 _tail 内走全（checker.check 第 3 层），越权用户二次检索仍 0 泄漏（红线2）。
+    #
+    # 失败降级（审视 B1/B2）：HyDE 是"锦上添花"的增强——LLM 调用失败（GeneratorError/
+    # httpx 网络异常）或假设文档为空（LLM 返回空白）时，不应把本来能正常拒答的请求
+    # 变成 500。对齐生成路径的降级哲学（§5.6 无来源不陈述）：吞异常，沿用首轮 refused。
+    if result.refused and cfg.use_hyde and hyde_generator is not None:
+        try:
+            t0_hyde_gen = time.perf_counter()
+            hypo_doc = hyde_generator.generate_hypothetical(query)
+            timings["hyde_gen"] = time.perf_counter() - t0_hyde_gen
 
-    ranked = reranker.rerank(query, [c[3] for c in cand])[: cfg.top_k]
+            # 空假设文档守卫（审视 B2）：LLM 可能返回空白（推理耗尽/异常），
+            # embed 空白向量无意义且会引入噪声——跳过二次检索，沿用首轮 refused。
+            if not hypo_doc.strip():
+                logger.warning("HyDE 生成空假设文档，跳过二次检索（query=%r）", query[:80])
+                return result
 
-    hits: list[RetrievedChunk] = []
-    for idx, score in ranked:
-        cid, did, seq, text = cand[idx]
-        rec = docmap.get(did, {}).get(seq, {})
-        parent_seq = rec.get("parent_seq")
-        parent_text = ""
-        if parent_seq is not None:
-            prec = docmap.get(did, {}).get(parent_seq)
-            parent_text = prec.get("text", "") if prec else ""
-        hits.append(
-            RetrievedChunk(
-                chunk_id=cid,
-                doc_id=str(did),
-                score=float(score),
-                chunk_type=rec.get("type", "text"),
-                text=text,
-                parent_text=parent_text,
-            )
-        )
+            t0_hyde_embed = time.perf_counter()
+            hypo_vec = embedder.embed([hypo_doc])[0].dense
+            timings["hyde_embed"] = time.perf_counter() - t0_hyde_embed
 
-    refused = not hits or hits[0].score < cfg.rerank_min_score
-    return RetrieveResult(
-        hits=hits,
-        truncated_by_acl=truncated_by_acl,
-        truncated_by_fuse_top=truncated_by_fuse_top,
-        refused=refused,
-        n_candidates=len(fused),
-        n_acl_filtered=n_acl_filtered,
-    )
+            # 重跑 dense 路（用假设向量），bm25/grep 复用首轮
+            t0_hyde_dense = time.perf_counter()
+            rankings["dense"] = _dense(hypo_vec)
+            timings["hyde_dense"] = time.perf_counter() - t0_hyde_dense
+
+            fused2 = rrf_fuse(rankings, k=cfg.rrf_k)
+            # 二次 _tail 用 pass2_ 前缀键，避免覆盖首轮 timings（审视 I1：perf 观测口径）
+            result = _tail(fused2, timings_prefix="pass2_")
+        except Exception:  # noqa: BLE001 — HyDE 失败降级为首轮 refused（审视 B1）
+            logger.warning("HyDE 二次检索失败，沿用首轮 refused 结果", exc_info=True)
+
+    return result
 
 
 __all__ = ["RetrieveConfig", "RetrieveResult", "retrieve"]

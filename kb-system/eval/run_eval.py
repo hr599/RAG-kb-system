@@ -43,12 +43,17 @@ _SMOKE_PATH = Path(__file__).parent / "golden" / "smoke.jsonl"
 
 # 门禁阈值（设计 §8.2 / v2 §8.2，质量标准与文档量无关，规模调整时不降）
 # recall@10/MRR/拒答率有 spec 明确阈值；nDCG 无 spec，标 advisory（审视 N4：防无依据阈值漂移）
+# grep_accuracy：编号/代码标识符类查询的命中准确率（ANNOTATION_GUIDE 专项 ≥95%）
 GATES: dict[str, float] = {
     "recall@10_chunk": 0.90,
     "mrr_chunk": 0.75,
     "ndcg@10_chunk": 0.75,  # advisory：无 spec 阈值，对齐 MRR 作参考性门禁
     "refusal_accuracy": 0.90,
+    "grep_accuracy": 0.95,  # grep 专项（编号/代码标识符），设计 §8.2 ≥95%
 }
+
+# grep 类查询的 type 值（grep_smoke.jsonl 用，run_eval 据此筛选算 grep_accuracy）
+_GREP_TYPES = frozenset({"code-identifier", "alphanumeric-code", "error-code"})
 
 
 def _load_golden(path: Path) -> list[dict]:
@@ -118,6 +123,34 @@ def compute_metrics(
         f"ndcg@{k}_chunk": round(mean_ndcg_at_k(gold_chunks, ranked_chunks_list, k), 4),
         "n": len(golden),
     }
+
+
+def compute_grep_accuracy(
+    golden: list[dict],
+    per_query_hits: list[list],  # type: ignore[type-arg]
+) -> float | None:
+    """grep 专项准确率（§5.25 D1）：编号/代码标识符类查询的 gold 命中率。
+
+    只对 type ∈ _GREP_TYPES 的 golden 行算：该行任一 gold_chunk_id 出现在 hits 则算命中。
+    返回 命中数 / grep 类总数。golden 无 grep 类行时返回 None（门禁走 N/A）。
+
+    与 recall@k 的区别：recall@k 要求 gold 落在 top-k（定位精度），grep_accuracy 只要求
+    命中（grep 是精确匹配，命中即正确，不关心排名）——对齐 ANNOTATION_GUIDE"编号精确串 ≥95%"。
+    """
+    grep_hits = 0
+    grep_total = 0
+    for qa, hits in zip(golden, per_query_hits, strict=True):
+        if qa.get("type") not in _GREP_TYPES:
+            continue
+        grep_total += 1
+        gold_chunks = set(qa.get("gold_chunk_ids", []))
+        hit_chunks = {str(h.chunk_id) for h in hits} if hits else set()
+        # 用属性访问兼容 RetrievedChunk / dict；gold 非 empty 时任一命中即算对
+        if gold_chunks and (gold_chunks & hit_chunks):
+            grep_hits += 1
+    if grep_total == 0:
+        return None
+    return round(grep_hits / grep_total, 4)
 
 
 def _is_finite_metric(value: object) -> bool:
@@ -202,8 +235,11 @@ def extract_trap_refused_flags(golden: list[dict], per_query_refused: list[bool]
     ]
 
 
-def run_eval(golden: list[dict], *, k: int = 10) -> dict:
-    """跑 golden，返回 doc+chunk 双粒度指标。真跑连外部服务。"""
+def run_eval(golden: list[dict], *, k: int = 10, use_hyde: bool = False) -> dict:
+    """跑 golden，返回 doc+chunk 双粒度指标。真跑连外部服务。
+
+    §5.25 D2：use_hyde=True 时启用 HyDE 二次检索（首轮 refused 触发），供 A/B 价值验证。
+    """
     from index.embedder import TEIEmbedder
     from index.es_store import ElasticFullTextStore
     from index.milvus_store import MilvusVectorStore
@@ -224,6 +260,15 @@ def run_eval(golden: list[dict], *, k: int = 10) -> dict:
     # 审视 B2：默认启用 grep（编号类 golden 须经 grep 路径召回，否则 recall 虚低）。
     # golden 含 error-code/code-identifier/alphanumeric-code 类型时 grep 是关键召回源。
     cfg.use_grep = "auto"
+    # §5.25 D2：HyDE 开关（A/B 验证用）
+    cfg.use_hyde = use_hyde
+    # HyDE generator（use_hyde=True 时才需要；懒构造避免无谓 LLM 客户端）
+    hyde_generator = None
+    if use_hyde:
+        from gen.client import LiteLLMGenerator
+        from retrieval.hyde import LiteLLMHydeGenerator
+
+        hyde_generator = LiteLLMHydeGenerator(LiteLLMGenerator(settings))
     # 审视 L4 守卫：--k > fuse_top 时 rerank 输出最多 fuse_top 条，recall@k 系统性偏低
     if k > cfg.fuse_top:
         logger.warning(
@@ -250,6 +295,7 @@ def run_eval(golden: list[dict], *, k: int = 10) -> dict:
                 user=user,
                 query=qa["query"],
                 cfg=cfg,
+                hyde_generator=hyde_generator,
             )
             per_query_hits.append(result.hits)
             per_query_refused.append(result.refused)
@@ -265,6 +311,12 @@ def run_eval(golden: list[dict], *, k: int = 10) -> dict:
         metrics["refusal_accuracy"] = round(refusal_accuracy(refusal_flags), 4)
     else:
         logger.info("golden 集无 refusal-trap 行，拒答率指标 N/A（--gate 会跳过该门禁）")
+    # §5.25 D1：grep 专项准确率（编号/代码标识符类查询）
+    grep_acc = compute_grep_accuracy(golden, per_query_hits)
+    if grep_acc is not None:
+        metrics["grep_accuracy"] = grep_acc
+    else:
+        logger.info("golden 集无 grep 类行（code-identifier/alphanumeric-code），grep_accuracy N/A")
     return metrics
 
 
@@ -292,6 +344,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="启用门禁判定（审视 I1：指标低于 GATES 阈值则非零退出，CI 挂 PR）",
     )
+    parser.add_argument(
+        "--hyde",
+        action="store_true",
+        help="§5.25 D2：启用 HyDE 二次检索（首轮 refused 触发），供 A/B 价值验证",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -307,7 +364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # §5.24 退出码三段：基础设施异常（连不上栈）→ return 3，而非冒泡 traceback。
     # 让 CI 能区分"评估没跑成（基础设施）"vs"评估跑了但门禁没过（return 2）"。
     try:
-        metrics = run_eval(golden, k=args.k)
+        metrics = run_eval(golden, k=args.k, use_hyde=args.hyde)
     except _INFRA_EXC as e:
         print(
             f"评估无法进行：基础设施不可达（{type(e).__name__}: {e}）。"

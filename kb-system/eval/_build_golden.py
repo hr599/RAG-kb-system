@@ -158,15 +158,54 @@ def build_candidates(
 
 
 def _load_manifest_from_pg() -> dict[str, list[str]]:
-    """真跑：从 PG 读 manifest（{source: [doc_id]}）。留接入点，真跑时实现。"""
-    raise NotImplementedError(
-        "PG manifest 读取待接入（真跑时从 documents 表按 source 分组读 doc_id）"
-    )
+    """真跑：从 PG 读 manifest（{source: [doc_id]}）。
+
+    按 source 分组读 is_current 的 doc_id（只取当前版本，对齐索引/对账口径）。
+    真跑连 PG（get_sessionmaker）；离线测试注入 manifest dict 绕过此函数。
+    """
+    from sqlalchemy import select
+
+    from ingest.db import get_sessionmaker
+    from ingest.models import Document
+
+    session_local = get_sessionmaker()
+    session = session_local()
+    try:
+        rows = session.execute(
+            select(Document.source, Document.doc_id).where(Document.is_current == True)  # noqa: E712
+        ).all()
+    finally:
+        session.close()
+    manifest: dict[str, list[str]] = {}
+    for source, doc_id in rows:
+        manifest.setdefault(source or "unknown", []).append(str(doc_id))
+    logger.info("PG manifest 读取：%s", {k: len(v) for k, v in manifest.items()})
+    return manifest
 
 
 def _load_content_from_minio() -> Callable[[str], str]:
-    """真跑：返回 doc_id→content.md 读取函数（从 MinIO 读）。留接入点。"""
-    raise NotImplementedError("MinIO content 读取待接入（真跑时从 kb-parsed bucket 读 content.md）")
+    """真跑：返回 doc_id→content.md 读取函数（从 MinIO kb-parsed bucket 读）。
+
+    复用 parse.storage.MinioParsedStorage.read_content_md（同款 MinIO 客户端）。
+    真跑连 MinIO；离线测试注入 content_reader 回调绕过此函数。
+    """
+    from ingest.config import get_settings
+    from parse.storage import MinioParsedStorage
+
+    settings = get_settings()
+    storage = MinioParsedStorage(settings)
+
+    def _read(doc_id: str) -> str:
+        from uuid import UUID
+
+        content = storage.read_content_md(UUID(doc_id))
+        # 自审 I4：空 content 可能是 MinIO 连接挂掉（返回空串）或对象不存在。
+        # 不静默返回空——warn 让 build_candidates 的 except 能感知"大面积读取失败"。
+        if not content or not content.strip():
+            logger.warning("doc %s 的 content 为空（可能 MinIO 未连接或对象缺失）", doc_id)
+        return content
+
+    return _read
 
 
 def main(argv: Sequence[str] | None = None) -> int:

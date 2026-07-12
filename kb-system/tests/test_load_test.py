@@ -73,3 +73,109 @@ def test_percentile_p100_is_max() -> None:
     """p100 = max（线性插值边界正确）。"""
     latencies = [float(i) for i in range(1, 101)]
     assert percentile(latencies, 100) == 100.0
+
+
+# ── §5.25 D4：load_test main 退出码 + p95 门禁 ──
+
+
+def test_main_gate_p95_pass_exits_0(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """D4：--gate-p95 指定，所有梯度 p95 ≤ 阈值 → return 0。"""
+    import eval.load_test as lt
+
+    async def _mock_run(base_url, concurrencies, reqs, user_id):
+        return [{"concurrency": c, "p95": 0.5, "n_success": reqs} for c in concurrencies]
+
+    monkeypatch.setattr(lt, "_run", _mock_run)
+    rc = lt.main(["--concurrency", "1,5", "--reqs", "5", "--gate-p95", "1.0"])
+    assert rc == 0
+
+
+def test_main_gate_p95_fail_exits_2(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """D4：--gate-p95 指定，某梯度 p95 > 阈值 → return 2（门禁失败）。"""
+    import eval.load_test as lt
+
+    async def _mock_run(base_url, concurrencies, reqs, user_id):
+        return [
+            {"concurrency": 1, "p95": 0.5, "n_success": reqs},  # 通过
+            {"concurrency": 5, "p95": 2.0, "n_success": reqs},  # 超阈值
+        ]
+
+    monkeypatch.setattr(lt, "_run", _mock_run)
+    rc = lt.main(["--concurrency", "1,5", "--reqs", "5", "--gate-p95", "1.5"])
+    assert rc == 2
+
+
+def test_main_no_gate_exits_0(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """D4：不指定 --gate-p95 → 不做门禁判定，无论 p95 多少都 return 0。"""
+    import eval.load_test as lt
+
+    async def _mock_run(base_url, concurrencies, reqs, user_id):
+        return [{"concurrency": c, "p95": 999.0, "n_success": reqs} for c in concurrencies]
+
+    monkeypatch.setattr(lt, "_run", _mock_run)
+    rc = lt.main(["--concurrency", "1", "--reqs", "5"])
+    assert rc == 0
+
+
+def test_main_accepts_argv(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """D4：main 接受 argv 参数（可注入单测，原 main() 不接受）。
+
+    返回有 n_success 的结果（非空跑），验 argv 解析正确。
+    """
+    import eval.load_test as lt
+
+    captured = {}
+
+    async def _mock_run(base_url, concurrencies, reqs, user_id):
+        captured["concs"] = concurrencies
+        return [{"concurrency": c, "p95": 0.5, "n_success": reqs} for c in concurrencies]
+
+    monkeypatch.setattr(lt, "_run", _mock_run)
+    rc = lt.main(["--concurrency", "10,20", "--reqs", "50"])
+    assert rc == 0
+    assert captured["concs"] == [10, 20]
+
+
+def test_main_empty_results_exits_3(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """§5.25 D4 第 2 轮：空跑（results=[]，golden 缺失）→ return 3，不能假判门禁通过。
+
+    与 B1 同源：空 results 时 percentile 无意义，门禁若判通过是假绿。
+    """
+    import eval.load_test as lt
+
+    async def _mock_run(base_url, concurrencies, reqs, user_id):
+        return []
+
+    monkeypatch.setattr(lt, "_run", _mock_run)
+    rc = lt.main(["--concurrency", "1", "--reqs", "5", "--gate-p95", "1.0"])
+    assert rc == 3
+
+
+def test_main_all_failed_exits_3_not_fake_pass(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """§5.25 D4 自审 B1：服务不可达全失败 → return 3，不能因 p95=0.0 假判门禁通过。
+
+    场景：_run_one 吞异常返回 status=0，所有梯度 latencies=[] → p95=percentile([])=0.0。
+    修前：--gate-p95 1.0 下 0.0 > 1.0 = False → 打印"门禁通过"→ return 0（假绿）。
+    修后：全失败（n_success=0）先判 return 3。
+    """
+    import eval.load_test as lt
+
+    async def _mock_run(base_url, concurrencies, reqs, user_id):
+        # 模拟服务不可达：所有请求失败，latencies 空
+        return [
+            {
+                "concurrency": c,
+                "p50": 0.0,
+                "p95": 0.0,
+                "p99": 0.0,
+                "max": 0.0,
+                "n_success": 0,
+                "n_fail": reqs,
+            }
+            for c in concurrencies
+        ]
+
+    monkeypatch.setattr(lt, "_run", _mock_run)
+    # 即使指定了 --gate-p95，全失败也应 return 3 而非假判通过
+    rc = lt.main(["--concurrency", "1,5", "--reqs", "10", "--gate-p95", "1.0"])
+    assert rc == 3, "全失败应 return 3（基础设施），不能因 p95=0.0 假判门禁通过"

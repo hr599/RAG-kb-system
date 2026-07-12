@@ -57,12 +57,19 @@ class MilvusVectorStore:
         collection: str = "kb_chunks",
         dim: int = 1024,
         enable_sparse: bool = True,
+        hnsw_m: int = 16,
+        hnsw_ef_construction: int = 200,
+        search_ef_base: int = 64,
     ) -> None:
         self._host = host
         self._port = port
         self._name = collection
         self._dim = dim
         self._sparse = enable_sparse
+        # §5.25 D3：HNSW 参数配置化（原硬编码 M=16/efC=200/ef=max(64,limit*4)）
+        self._hnsw_m = hnsw_m
+        self._hnsw_ef_construction = hnsw_ef_construction
+        self._search_ef_base = search_ef_base
         self._collection = None
 
     @classmethod
@@ -73,6 +80,9 @@ class MilvusVectorStore:
             collection=settings.milvus_collection,
             dim=settings.embed_dim,
             enable_sparse=settings.index_enable_sparse,
+            hnsw_m=settings.milvus_hnsw_m,
+            hnsw_ef_construction=settings.milvus_hnsw_ef_construction,
+            search_ef_base=settings.milvus_search_ef_base,
         )
 
     def _connect(self) -> None:
@@ -112,7 +122,7 @@ class MilvusVectorStore:
             {
                 "index_type": "HNSW",
                 "metric_type": "IP",
-                "params": {"M": 16, "efConstruction": 200},
+                "params": {"M": self._hnsw_m, "efConstruction": self._hnsw_ef_construction},
             },
         )
         if self._sparse:
@@ -196,8 +206,9 @@ class MilvusVectorStore:
             data=[query_dense],
             anns_field="dense",
             # ef 候选池取 4× 返回数（审视 C9）：HNSW 的 ef 应远大于 limit 以保证召回质量，
-            # ef==limit 时近似"取前 limit 个"召回偏低。下限 64 保最小搜索预算。
-            param={"metric_type": "IP", "params": {"ef": max(64, limit * 4)}},
+            # ef==limit 时近似"取前 limit 个"召回偏低。下限 search_ef_base 保最小搜索预算。
+            # §5.25 D3：ef_base 配置化（原硬编码 64），调大增召回但增延迟。
+            param={"metric_type": "IP", "params": {"ef": max(self._search_ef_base, limit * 4)}},
             limit=limit,
             expr=self._scope_expr(tenant_id, max_classification),
             output_fields=["doc_id"],

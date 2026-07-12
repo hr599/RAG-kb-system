@@ -334,7 +334,7 @@ def test_main_gate_fails_exits_2(monkeypatch, tmp_path) -> None:  # type: ignore
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10: {"recall@10_chunk": 0.5, "mrr_chunk": 0.5, "n": 1},
+        lambda golden, k=10, use_hyde=False: {"recall@10_chunk": 0.5, "mrr_chunk": 0.5, "n": 1},
     )
     rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10", "--gate"])
     assert rc == 2
@@ -352,7 +352,7 @@ def test_main_gate_pass_exits_0(monkeypatch, tmp_path) -> None:  # type: ignore[
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10: {
+        lambda golden, k=10, use_hyde=False: {
             "recall@10_chunk": 0.95,
             "mrr_chunk": 0.85,
             "ndcg@10_chunk": 0.85,
@@ -381,7 +381,7 @@ def test_main_gate_k_not_10_exits_2(monkeypatch, tmp_path) -> None:  # type: ign
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10: {"recall@10_chunk": 0.95, "mrr_chunk": 0.85, "n": 1},
+        lambda golden, k=10, use_hyde=False: {"recall@10_chunk": 0.95, "mrr_chunk": 0.85, "n": 1},
     )
     rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "5", "--gate"])
     assert rc == 2
@@ -398,7 +398,7 @@ def test_main_no_gate_exits_0(monkeypatch, tmp_path) -> None:  # type: ignore[no
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10: {"recall@10_chunk": 0.0, "mrr_chunk": 0.0, "n": 1},
+        lambda golden, k=10, use_hyde=False: {"recall@10_chunk": 0.0, "mrr_chunk": 0.0, "n": 1},
     )
     rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10"])
     assert rc == 0
@@ -432,7 +432,7 @@ def test_main_infra_error_exits_3(monkeypatch, tmp_path) -> None:  # type: ignor
 
     golden_path = _write_golden(tmp_path)
 
-    def _raise_infra(golden, k=10):  # type: ignore[no-untyped-def]
+    def _raise_infra(golden, k=10, use_hyde=False):  # type: ignore[no-untyped-def]
         raise httpx.ConnectError("Milvus unreachable")
 
     monkeypatch.setattr(run_eval_mod, "run_eval", _raise_infra)
@@ -449,7 +449,7 @@ def test_main_programming_error_not_caught_as_infra(monkeypatch, tmp_path) -> No
 
     golden_path = _write_golden(tmp_path)
 
-    def _raise_bug(golden, k=10):  # type: ignore[no-untyped-def]
+    def _raise_bug(golden, k=10, use_hyde=False):  # type: ignore[no-untyped-def]
         raise ValueError("programming bug")
 
     monkeypatch.setattr(run_eval_mod, "run_eval", _raise_bug)
@@ -527,3 +527,56 @@ def test_evaluate_gates_none_value_is_na() -> None:
     assert result["recall@10_chunk_passed"] is None
     assert result["mrr_chunk_passed"] is True
     assert result["overall_passed"] is True
+
+
+# ── §5.25 D1：grep 专项准确率（compute_grep_accuracy）──
+from eval.run_eval import compute_grep_accuracy  # noqa: E402
+
+
+def test_compute_grep_accuracy_all_hit() -> None:
+    """grep 类查询全命中 → accuracy=1.0。"""
+    golden = [
+        {"qid": "g1", "type": "code-identifier", "gold_chunk_ids": ["c1"]},
+        {"qid": "g2", "type": "alphanumeric-code", "gold_chunk_ids": ["c2"]},
+    ]
+    hits = [[_MockHit("c1", "d1")], [_MockHit("c2", "d2")]]
+    assert compute_grep_accuracy(golden, hits) == 1.0
+
+
+def test_compute_grep_accuracy_partial() -> None:
+    """2 条 grep 查询命中 1 条 → accuracy=0.5。"""
+    golden = [
+        {"qid": "g1", "type": "code-identifier", "gold_chunk_ids": ["c1"]},
+        {"qid": "g2", "type": "alphanumeric-code", "gold_chunk_ids": ["c2"]},
+    ]
+    # g1 命中 c1，g2 未命中（hits 是 c3）
+    hits = [[_MockHit("c1", "d1")], [_MockHit("c3", "d3")]]
+    assert compute_grep_accuracy(golden, hits) == 0.5
+
+
+def test_compute_grep_accuracy_no_grep_rows_returns_none() -> None:
+    """golden 无 grep 类行（全是 informational）→ None（门禁走 N/A）。"""
+    golden = [
+        {"qid": "q1", "type": "informational", "gold_chunk_ids": ["c1"]},
+        {"qid": "q2", "type": "navigational", "gold_chunk_ids": ["c2"]},
+    ]
+    hits = [[_MockHit("c1", "d1")], [_MockHit("c2", "d2")]]
+    assert compute_grep_accuracy(golden, hits) is None
+
+
+def test_compute_grep_accuracy_ignores_non_grep_rows() -> None:
+    """只对 grep 类行算，informational 行不计入分母。"""
+    golden = [
+        {"qid": "g1", "type": "code-identifier", "gold_chunk_ids": ["c1"]},
+        {"qid": "i1", "type": "informational", "gold_chunk_ids": ["c_missing"]},
+    ]
+    hits = [[_MockHit("c1", "d1")], [_MockHit("c_other", "d2")]]
+    # grep 类 1/1 = 1.0（informational 不算）
+    assert compute_grep_accuracy(golden, hits) == 1.0
+
+
+def test_grep_accuracy_gate_in_gates() -> None:
+    """D1：GATES 含 grep_accuracy=0.95（设计 §8.2 ≥95%）。"""
+    from eval.run_eval import GATES
+
+    assert GATES["grep_accuracy"] == 0.95

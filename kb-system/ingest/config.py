@@ -119,6 +119,12 @@ class Settings(BaseSettings):
     es_index: str = "kb_chunks"
     # 索引批处理失败率阈值（对齐 parse/chunk 护栏）
     index_max_failure_rate: float = 0.03
+    # §5.25 D3：Milvus HNSW 索引参数（建索引时定，改了需 drop+recreate+reindex）。
+    # 默认值 = 原硬编码值（零行为变化）。调大 M/efConstruction 增召回但增建索时间/内存。
+    milvus_hnsw_m: int = 16
+    milvus_hnsw_ef_construction: int = 200
+    # 查询时 efSearch 基数（search param ef = max(this, limit*4)）。运行时可调，无需重建。
+    milvus_search_ef_base: int = 64
 
     # ── 检索（M4，设计文档 §5 / v2 §5）──────────────────────────────
     # 跨引擎 RRF 常数（k=60 起步，golden set 调参，可降 30–40）

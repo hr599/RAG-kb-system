@@ -1159,6 +1159,92 @@ ruff check 全过；**`uv run pytest` = 550 passed**（基线 537 + 阶段一新
 
 ---
 
+## §5.25 M4 剩余价值验收：golden 代码侧 + HyDE 验证 + Milvus 调优 + locust（2026-07-12）
+
+§5.24 阶段一工程地基收尾后，推进 M4 Phase 2 剩余的"价值验收"四项。代码侧全部就位，
+真跑验证（需本机栈在线）留后续。每项独立可拆分，全部 TDD + 自审两轮循环收敛。
+
+### D1：300 golden 代码侧补全
+
+- **`_build_golden.py` 两个 NotImplementedError 补真实现**：
+  - `_load_manifest_from_pg()`：从 PG `documents` 表按 source 分组读 is_current 的 doc_id（对齐
+    索引/对账口径）。返回 `{source: [doc_id_str]}`。
+  - `_load_content_from_minio()`：复用 `MinioParsedStorage.read_content_md`，返回 doc_id→content
+    读取函数。空 content 加 warning（自审 I4：防 MinIO 大面积不通时静默喂空给 RAGAS）。
+  - `_default_qa_generator`（RAGAS TestsetGenerator）仍 NotImplementedError——依赖 ragas API 版本
+    + ragas 在 [eval] 可选组未装，保留接入点。
+- **`run_eval.py` GATES 加 grep_accuracy=0.95**（设计 §8.2 编号/代码标识符 ≥95%）：
+  - 新增 `compute_grep_accuracy(golden, per_query_hits)` 纯函数：只对 type ∈
+    {code-identifier, alphanumeric-code, error-code} 的 golden 行算命中率（grep 精确匹配，
+    命中即正确不关心排名）。无 grep 类行返回 None（门禁走 N/A）。
+  - `run_eval` 函数消费：grep_acc 非 None 时塞进 metrics，evaluate_gates 据此判定。
+- **口径**：300 全量人工标注是周级工作（ANNOTATION_GUIDE.md 流程），不在本轮。本轮只补代码
+  骨架 + grep 门禁键，让后续标注能直接跑 `--gate`。
+
+### D2：HyDE 语义验证脚本
+
+- **`retrieval/main.py` RetrieveRequest 加 `use_hyde: bool = False`**：`_run_retrieve` 用
+  `req.use_hyde`（替代原硬编码 False）。`_retrieve_for_chat`（/chat）仍保守 use_hyde=False
+  （chat 是生产端点，HyDE 触发引入额外 LLM 调用 + 延迟 + 失败面）。
+- **`run_eval.py` 加 `--hyde` 标志**：run_eval 函数加 `use_hyde` 参数，True 时构造
+  `LiteLLMHydeGenerator`（复用 chat-main generator）传给 retrieve。eval 路径从"完全不走 HyDE"
+  变为可选走 HyDE。
+- **新建 `eval/_hyde_probe.py`（A/B 对比脚本）**：
+  - `run_ab_comparison(golden, k)`：跑两遍（use_hyde=False vs True），返回 baseline/hyde 两套
+    metrics + per_query_diff（rescued: baseline miss→hyde hit；lost: 反之）。
+  - main 输出汇总表（recall/MRR/nDCG 差值）+ rescued/lost 前 5 条。
+  - CLI：`python -m eval._hyde_probe --golden <语义型.jsonl> --k 10`。
+
+### D3：Milvus 索引参数配置化 + 调优
+
+- **`ingest/config.py` 加 3 个 HNSW 字段**：`milvus_hnsw_m=16` / `milvus_hnsw_ef_construction=200` /
+  `milvus_search_ef_base=64`（默认值 = 原硬编码，零行为变化）。
+- **`milvus_store.py` 读配置**：`__init__` 加 `hnsw_m/hnsw_ef_construction/search_ef_base` 参数；
+  `from_settings` 读 settings；`ensure_collection` 建 HNSW 索引用 `self._hnsw_m/ef_construction`
+  （存量 collection 走 load 不重建，不受影响）；`search_dense` 的 ef 用
+  `max(self._search_ef_base, limit*4)`。
+- **新建 `index/_milvus_tune_probe.py`（ef 调优脚本）**：扫一组 ef_base 值（默认 64/128/256/512），
+  各值下跑 recall@10 + p50/p95/mean，找 recall/延迟甜区。只调查询 ef（运行时可调），不改建索引
+  参数（需 drop+recreate+reindex 26 万 chunk，成本高）。
+
+### D4：locust 峰值压测接入
+
+- **`pyproject.toml` 加 `[load]` 可选组**：`locust>=2.20`（独立组，不污染 [eval]）。
+- **新建 `eval/locustfile.py`**：`KbUser` 类，`@task(8) retrieve` + `@task(2) chat`，query 从
+  smoke+grep_smoke 循环抽样。复用 load_test query 加载。标注 u_admin 全权限（ACL 成本未计入）。
+- **`load_test.py` 补退出码 + argv + 门禁**：main 加 `argv` 参数（可注入单测）+ `--gate-p95`
+  标志（p95 超阈值 return 2）+ 基础设施异常 return 3。`_ramp` 返回 `(latencies, fail_count)`，
+  `_run` results 加 `n_success`/`n_fail`。
+
+### 自审：两轮循环收敛
+
+| 轮 | 发现 | 处置 |
+|---|---|---|
+| **1** | 1🔴B1（load_test 服务不可达门禁假绿：_run_one 吞异常→latencies 空→p95=0.0 被判通过）+ 4🟡（I1 results 缺失败率字段/I2 locust u_admin 掩盖 ACL/I3 locustfile sys.path 脆弱/I4 _load_content 静默吞 MinIO 故障） | B1+I1 修（_ramp 返回 fail_count，main 先判全失败 return 3）；I2 标注；I3 统一 import 风格；I4 空 content warning |
+| **2** | 无新 blocking/important；1🟡既有边界（results=[] 空跑假绿，B1 守卫 `if results and` 漏空列表） | 顺手修：守卫扩展为 `if not results or all(...)`，空跑也 return 3 |
+
+**教训**：B1 是典型的"评估工具吞异常导致门禁假绿"——与 §5.24 阶段一 E1（main 退出码测试假绿）
+同源模式。load_test 的 `_run_one` 把 HTTP 错误吞成 status=0，外层 try/except 捕不到，门禁据
+p95=0.0 假判通过。**评估/压测工具的失败路径必须让上层可感知**（n_success 字段 + 全失败守卫），
+不能在子函数静默吞。
+
+### 最终验证
+
+ruff check 全过；**`uv run pytest` = 569 passed**（基线 550 + 阶段二新增 19：D1 grep 5 + build_golden 2
++ D2 hyde_probe 3 + D3 milvus_store 3 + D4 load_test 6）。
+
+**未做（边界）**：
+- 300 全量 golden 人工标注（周级，ANNOTATION_GUIDE.md 流程，本轮只补代码骨架 + grep 门禁键）。
+- RAGAS TestsetGenerator 真跑（`_default_qa_generator` 仍 NotImplementedError，依赖 ragas API + 装 [eval]）。
+- HyDE A/B 真跑（需语义型 golden + 本机栈 + LiteLLM 在线）。
+- Milvus ef 调优真跑（需本机栈在线，调参 + 对比）。
+- locust 峰值压测真跑（需本机栈稳定，2×10min 稳态）。
+- 建索引参数（M/efConstruction）调优需重建 collection，留后续。
+
+**下一步**：M5 安全验收主体（撤销传播完整链路 / PII / 注入纵深六项 / 审计 6 类 action），R1/R2/R6 前置已清零、工程地基（CI+对账 job+退出码）已就位。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成

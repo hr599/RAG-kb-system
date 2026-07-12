@@ -124,3 +124,67 @@ def test_build_candidates_uses_injected_qa_generator(tmp_path: Path) -> None:
     assert out.exists()
     lines = out.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == n
+
+
+# ── §5.25 D1：_load_manifest_from_pg / _load_content_from_minio 真实现 ──
+# 原 NotImplementedError 占位，本轮补真逻辑。用 mock session/storage 验管线连通（不连真 PG/MinIO）。
+
+
+def test_load_manifest_from_pg_groups_by_source(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """_load_manifest_from_pg 从 PG 读 documents 表，按 source 分组返回 {source: [doc_id]}。
+
+    只读 is_current=True 的文档（对齐索引口径）。
+    """
+    from eval._build_golden import _load_manifest_from_pg
+
+    # mock session.execute 返回 (source, doc_id) 行
+    class _MockResult:
+        def all(self):
+            return [
+                ("cninfo", "00000000-0000-0000-0000-000000000001"),
+                ("cninfo", "00000000-0000-0000-0000-000000000002"),
+                ("arxiv", "00000000-0000-0000-0000-000000000003"),
+            ]
+
+    class _MockSession:
+        def execute(self, stmt):
+            return _MockResult()
+
+        def close(self):
+            pass
+
+    def _mock_sessionmaker():
+        return lambda: _MockSession()
+
+    monkeypatch.setattr("eval._build_golden.get_settings", lambda: None, raising=False)
+    monkeypatch.setattr("ingest.db.get_sessionmaker", _mock_sessionmaker)
+    # ingest.config.get_settings 在函数内 import，patch 它
+    monkeypatch.setattr("ingest.config.get_settings", lambda: None)
+
+    manifest = _load_manifest_from_pg()
+    assert manifest["cninfo"] == [
+        "00000000-0000-0000-0000-000000000001",
+        "00000000-0000-0000-0000-000000000002",
+    ]
+    assert manifest["arxiv"] == ["00000000-0000-0000-0000-000000000003"]
+
+
+def test_load_content_from_minio_reads_via_storage(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """_load_content_from_minio 返回的 reader 调 MinioParsedStorage.read_content_md。"""
+    from eval._build_golden import _load_content_from_minio
+
+    class _MockStorage:
+        def __init__(self, settings):
+            pass
+
+        def read_content_md(self, doc_id):
+            return f"content for {doc_id}"
+
+    monkeypatch.setattr("ingest.config.get_settings", lambda: None)
+    monkeypatch.setattr("parse.storage.MinioParsedStorage", _MockStorage)
+
+    reader = _load_content_from_minio()
+    from uuid import UUID
+
+    doc_id = UUID("00000000-0000-0000-0000-000000000001")
+    assert reader(str(doc_id)) == f"content for {doc_id}"

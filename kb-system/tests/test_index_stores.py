@@ -100,3 +100,42 @@ def test_build_mapping_ik_and_fallback() -> None:
     assert props["doc_id"]["type"] == "keyword"
     std = build_mapping(use_ik=False)
     assert std["mappings"]["properties"]["text"]["analyzer"] == "standard"
+
+
+# ── §5.25 D3：Milvus HNSW 参数配置化 ──
+def test_milvus_store_defaults_match_hardcoded_values() -> None:
+    """D3：默认值 = 原硬编码值（M=16/efC=200/ef_base=64），零行为变化。"""
+    from index.milvus_store import MilvusVectorStore
+
+    store = MilvusVectorStore("localhost", 19530)
+    assert store._hnsw_m == 16
+    assert store._hnsw_ef_construction == 200
+    assert store._search_ef_base == 64
+
+
+def test_milvus_store_from_settings_reads_hnsw_config() -> None:
+    """D3：from_settings 读 settings 的 HNSW 参数（不连 Milvus，只验实例字段）。"""
+    from index.milvus_store import MilvusVectorStore
+    from ingest.config import Settings
+
+    settings = Settings(
+        milvus_hnsw_m=32,
+        milvus_hnsw_ef_construction=400,
+        milvus_search_ef_base=128,
+    )
+    store = MilvusVectorStore.from_settings(settings)
+    assert store._hnsw_m == 32
+    assert store._hnsw_ef_construction == 400
+    assert store._search_ef_base == 128
+
+
+def test_milvus_store_custom_params_via_constructor() -> None:
+    """D3：构造器直接传参（调优脚本用）。"""
+    from index.milvus_store import MilvusVectorStore
+
+    store = MilvusVectorStore(
+        "localhost", 19530, hnsw_m=48, hnsw_ef_construction=500, search_ef_base=256
+    )
+    assert store._hnsw_m == 48
+    assert store._hnsw_ef_construction == 500
+    assert store._search_ef_base == 256

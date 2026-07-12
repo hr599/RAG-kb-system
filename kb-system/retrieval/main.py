@@ -78,6 +78,8 @@ class RetrieveRequest(BaseModel):
     top_k: int = 8
     # 审视 I2：Literal 校验，拒绝无效值（"AUTO"/"true"/拼写错误）静默关闭 grep
     use_grep: Literal["auto", "off", "on"] = "auto"
+    # §5.25 D2：HyDE 开关（默认 False 保守；True 时首轮 refused 触发二次检索）
+    use_hyde: bool = False
 
 
 class RetrievedChunkOut(BaseModel):
@@ -205,9 +207,8 @@ def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
         top_k=req.top_k,
         rerank_min_score=_components.cfg.rerank_min_score,
         use_grep=req.use_grep,
-        # Phase 2f：HyDE 默认 False（保守，对齐 use_grep 策略）。端点层不暴露开关——
-        # HyDE 触发条件（首轮 refused）由 retrieve 内部判定，开启只改 cfg.use_hyde 即可。
-        use_hyde=False,
+        # §5.25 D2：HyDE 开关由请求传入（默认 False；A/B 验证时传 True）
+        use_hyde=req.use_hyde,
     )
     session = _components.session_local()
     try:

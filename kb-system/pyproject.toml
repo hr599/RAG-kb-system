@@ -54,6 +54,12 @@ eval = [
     "ragas>=0.1",
     "deepeval>=1.4",
 ]
+# §5.25 D4：峰值压测依赖。不进主 dependencies，按需装：
+#   pip install -e ".[load]"
+# 现有 eval/load_test.py 是 httpx 自写（零依赖），locust 用于持续峰值压测（2×10min 稳态 + Web UI）。
+load = [
+    "locust>=2.20",
+]
 
 [build-system]
 requires = ["hatchling"]

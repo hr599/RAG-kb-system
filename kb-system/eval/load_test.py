@@ -27,7 +27,9 @@ import asyncio
 import contextlib
 import logging
 import statistics
+import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import httpx
@@ -79,9 +81,7 @@ def percentile(latencies: list[float], pct: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * frac
 
 
-async def _run_one(
-    client: httpx.AsyncClient, url: str, payload: dict
-) -> tuple[float, int]:
+async def _run_one(client: httpx.AsyncClient, url: str, payload: dict) -> tuple[float, int]:
     """单次 POST /retrieve，返回 (elapsed_s, status_code)。异常记 status=0。"""
     t0 = time.perf_counter()
     try:
@@ -98,10 +98,12 @@ async def _ramp(
     user_id: str,
     concurrency: int,
     total_reqs: int,
-) -> list[float]:
+) -> tuple[list[float], int]:
     """梯度压测：asyncio.Semaphore 限并发，循环抽样 query 发 total_reqs 个请求。
 
-    返回成功的延迟列表（秒）。失败的请求记 log 不进列表（p95 只算成功的）。
+    返回 (成功的延迟列表, 失败数)。失败的请求记 log 不进 latencies（p95 只算成功的）。
+    §5.25 D4 自审 B1：返回 fail_count 供 main 判"全失败→return 3"（防服务不可达时
+    p95=0.0 被门禁假判通过）。
     """
     url = f"{base_url}/retrieve"
     sem = asyncio.Semaphore(concurrency)
@@ -129,7 +131,7 @@ async def _ramp(
 
     if fail_count:
         logger.warning("concurrency=%d: %d 个请求失败（非 200），不进 p95", concurrency, fail_count)
-    return latencies
+    return latencies, fail_count
 
 
 async def _warmup(base_url: str, queries: list[str], user_id: str, n: int = 5) -> None:
@@ -165,30 +167,44 @@ def _print_stats(concurrency: int, latencies: list[float], total_reqs: int) -> N
     fail = total_reqs - len(latencies)
     print(
         f"  concurrency={concurrency:>3} | n={len(latencies):>4} "
-        f"p50={p50*1000:>7.0f}ms p95={p95*1000:>7.0f}ms p99={p99*1000:>7.0f}ms "
-        f"mean={mean*1000:>7.0f}ms max={mx*1000:>7.0f}ms | fail={fail}"
+        f"p50={p50 * 1000:>7.0f}ms p95={p95 * 1000:>7.0f}ms p99={p99 * 1000:>7.0f}ms "
+        f"mean={mean * 1000:>7.0f}ms max={mx * 1000:>7.0f}ms | fail={fail}"
     )
 
 
-async def _run(base_url: str, concurrencies: list[int], reqs: int, user_id: str) -> None:
-    """跑全梯度压测。"""
+async def _run(base_url: str, concurrencies: list[int], reqs: int, user_id: str) -> list[dict]:
+    """跑全梯度压测。返回每梯度的统计 dict（concurrency/p50/p95/p99/mean/max/fail）。"""
     queries = _load_queries()
     if not queries:
         print("错误：无 query 可用（smoke.jsonl 不存在？先跑 python -m eval._build_smoke）")
-        return
+        return []
     print(f"query 集：{len(queries)} 条（smoke + grep_smoke 循环抽样）")
     print(f"压测目标：{base_url}/retrieve | user={user_id} | 每档 {reqs} req\n")
 
     await _warmup(base_url, queries, user_id)
 
     print(f"{'梯度压测（标注：smoke 易查询上界，非 DoD 达标证据）':=^72}")
+    results: list[dict] = []
     for c in concurrencies:
-        latencies = await _ramp(base_url, queries, user_id, c, reqs)
+        latencies, fail_count = await _ramp(base_url, queries, user_id, c, reqs)
         _print_stats(c, latencies, reqs)
+        results.append(
+            {
+                "concurrency": c,
+                "p50": percentile(latencies, 50),
+                "p95": percentile(latencies, 95),
+                "p99": percentile(latencies, 99),
+                "max": max(latencies) if latencies else 0.0,
+                "n_success": len(latencies),
+                "n_fail": fail_count,
+            }
+        )
     print()
+    return results
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    """§5.25 D4：main 接受 argv（可注入单测）+ --gate-p95 门禁 + 退出码 3（基础设施）。"""
     parser = argparse.ArgumentParser(description="M4 p95 压测（轻量自写，零新依赖）")
     parser.add_argument("--base-url", default="http://localhost:8000", help="retrieval 服务地址")
     parser.add_argument(
@@ -198,11 +214,48 @@ def main() -> int:
     )
     parser.add_argument("--reqs", type=int, default=200, help="每档请求数（默认 200）")
     parser.add_argument("--user", default="u_admin", help="压测用户（默认 u_admin 全权限）")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--gate-p95",
+        type=float,
+        default=None,
+        help="§5.25 D4：p95 门禁阈值（秒）。指定后，任一梯度 p95 超阈值则 return 2",
+    )
+    args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     concurrencies = [int(x.strip()) for x in args.concurrency.split(",")]
-    asyncio.run(_run(args.base_url, concurrencies, args.reqs, args.user))
+    try:
+        results = asyncio.run(_run(args.base_url, concurrencies, args.reqs, args.user))
+    except (ConnectionError, OSError) as e:
+        print(
+            f"基础设施不可达：{type(e).__name__}: {e}。检查 retrieval 服务是否在线。",
+            file=sys.stderr,
+        )
+        return 3
+
+    # §5.25 D4 自审 B1：服务不可达时 _run_one 吞异常返回 status=0，latencies 空 → p95=0.0。
+    # 若不判全失败，门禁会把 p95=0.0 假判通过（违背 §5.24 退出码意图）。
+    # 第 2 轮：空跑（results=[]，golden 文件缺失）也是假绿——扩展守卫覆盖空列表。
+    # 全失败或空跑（无成功请求）→ return 3（基础设施不可达 / 配置错误）。
+    if not results or all(r.get("n_success", 0) == 0 for r in results):
+        print(
+            "压测未产生有效结果（全失败或无 query）。检查 retrieval 服务是否在线、"
+            "golden 文件是否存在。",
+            file=sys.stderr,
+        )
+        return 3
+
+    # §5.25 D4：p95 门禁
+    if args.gate_p95 is not None:
+        failed = [r for r in results if r.get("p95", 0) > args.gate_p95]
+        if failed:
+            print(
+                f"门禁未通过：p95 > {args.gate_p95}s 的梯度："
+                + ", ".join(f"c={r['concurrency']}(p95={r['p95']:.3f}s)" for r in failed),
+                file=sys.stderr,
+            )
+            return 2
+        print(f"门禁通过：所有梯度 p95 ≤ {args.gate_p95}s")
     return 0
 
 

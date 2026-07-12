@@ -189,11 +189,15 @@ def refresh_acl_one(
     fulltext_store: FullTextStore,
     doc_id: UUID,
 ) -> bool:
-    """把 doc.acl_groups 同步到 ES（不重 embed、不动 Milvus）。
+    """把 doc_acl（权威）派生的 acl_groups 同步到 ES（不重 embed、不动 Milvus）。
 
     progress B1：acl_groups 是易变字段，赋权同步 / 权限撤销（M5 <5s）只需更新 ES 此字段。
     Milvus 不存 acl_groups（易变字段不进向量库，红线2），故无需触碰。
     返回是否执行了刷新（doc 存在且 is_current）。
+
+    R1（§5.23）双真值源修复：原实现读 doc.acl_groups **列**写 ES——若 M5 撤销只改 doc_acl 表
+    不同步列 → 列是旧值 → ES 第 2 层用过期组 → 撞红线②。现改为**从 doc_acl 表派生**（权威），
+    并同步纠正列（一致性校验：列与表不一致时以表为准 + log warning，暴露"只改表没同步列"的 bug）。
 
     同步后 bump doc.acl_version：第 3 层 AclChecker 缓存键含 acl_version（authz/core.py），
     bump 即失效——保持"ES acl_groups 刷新 ↔ PG 缓存失效"的不变量（审视 C3）。
@@ -202,10 +206,25 @@ def refresh_acl_one(
     rollback 回滚 PG 的 version bump，ES 未写→两者都不变→下轮可重试。原顺序（先 ES 后 PG）
     在 PG 改抛异常时 rollback 只回滚 PG，ES 已写不可回滚→ES/PG 不一致无自愈。
     """
+    from ingest.acl_seed import derive_groups_from_acl
+
     doc = session.get(Document, doc_id)
     if doc is None or not doc.is_current:
         return False
-    acl_groups = list(doc.acl_groups or [])
+
+    # R1：从 doc_acl 表（权威）派生，不信任 Document.acl_groups 列
+    acl_groups = derive_groups_from_acl(session, doc_id)
+
+    # 一致性校验：列与表派生值不一致 → 以表为准纠正列 + 告警（暴露调用方未同步列的 bug）。
+    # 比较 sorted（acl_groups 列可能未排序但集合一致——此时无需纠正，避免 noisy warning）。
+    if sorted(doc.acl_groups or []) != acl_groups:
+        logger.warning(
+            "refresh_acl_one: doc %s 的 acl_groups 列 %s 与 doc_acl 表派生值 %s 不一致，"
+            "以表为准纠正列（R1：消除双真值源）",
+            doc_id, list(doc.acl_groups or []), acl_groups,
+        )
+        doc.acl_groups = acl_groups
+
     new_version = (doc.acl_version or 0) + 1
     doc.acl_version = new_version  # 先改 PG（随 runner commit 落库；ES 失败时 rollback）
     fulltext_store.update_acl_by_doc(str(doc_id), acl_groups)  # 后写 ES（不可回滚）

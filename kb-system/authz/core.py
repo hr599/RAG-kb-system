@@ -16,6 +16,7 @@ users/clearance 持久化表，留 M5。load_user 已注明。
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -55,26 +56,51 @@ def load_user(session: Session, user_id: str) -> User:
 
     ⚠ clearance 无持久化列（user_groups 仅 user_id/group_id）。本轮从 acl_seed.TEST_USERS
     的模拟 clearance 取值——**仅 dev/评估用**。生产接入真实身份源时需 users 表持久化，留 M5。
-    未知用户 clearance=0（最保守）、无组（看不到任何受控文档）。
+
+    R6（§5.23）生产降级守护：未知用户（不在 TEST_USERS）在 APP_ENV!=dev 时抛 ValueError
+    （fail-fast，拒绝静默 clearance=0）——生产部署后所有真实用户不在 TEST_USERS，若静默
+    clearance=0 且管理员误设高密级文档 classification=0 当公开 → 撞红线①。dev 下保持
+    clearance=0 + warning（dev/评估容忍）。
     """
     from ingest.acl_seed import TEST_USERS
+    from ingest.config import get_settings
 
     groups = list(session.scalars(select(UserGroup.group_id).where(UserGroup.user_id == user_id)))
-    clearance = next((int(u["clearance"]) for u in TEST_USERS if u["user_id"] == user_id), 0)  # type: ignore[call-overload]
+    sim = next((u for u in TEST_USERS if u["user_id"] == user_id), None)
+    if sim is not None:
+        clearance = int(sim["clearance"])  # type: ignore[call-overload]
+    else:
+        # 未知用户：dev 容忍（clearance=0 + warning），prod fail-fast（抛异常）
+        app_env = get_settings().app_env
+        if app_env != "dev":
+            raise ValueError(
+                f"生产环境（APP_ENV={app_env!r}）未知用户 {user_id!r}，"
+                f"拒绝静默 clearance=0（R6：防止误设 classification=0 撞红线①）。"
+                f"请接入真实身份源或把用户加入 TEST_USERS。"
+            )
+        logger.warning(
+            "dev 模式未知用户 %r clearance=0（仅 dev/评估容忍，生产会抛异常）", user_id
+        )
+        clearance = 0
     return User(user_id=user_id, groups=groups, clearance=clearance)
 
 
 class AclChecker:
-    """第 3 层兜底校验，带 (doc_id, acl_version) 缓存。
+    """第 3 层兜底校验，带 (doc_id, acl_version) LRU 缓存。
 
     权威真值 = PG doc_acl。缓存命中键含 acl_version：撤销/变更时 acl_version bump（M5），
     旧键自然失效 → 撤销即时生效（红线2 <5s）。本轮 acl_version 由 Document 行携带，
     检查时随 doc 一并读，无需额外失效逻辑。
+
+    R2（§5.23）缓存淘汰：原裸 dict 无上限，acl_version bump 产生新 key、旧 key 永不回收
+    → 进程级单例长生命周期内存无限增长。改 OrderedDict LRU：命中 move_to_end，超 maxsize
+    淘汰最久未用。None 语义保留（doc 不存在/非当前也缓存 None，避免反复回查 PG）。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, maxsize: int = 4096) -> None:
         # key=(doc_id, acl_version) → 该 doc 的授权组集合（None 表示 doc 不存在/非当前）
-        self._cache: dict[tuple[str, int], frozenset[str] | None] = {}
+        self._cache: OrderedDict[tuple[str, int], frozenset[str] | None] = OrderedDict()
+        self._maxsize = maxsize
 
     def _doc_groups(self, session: Session, doc_id: str) -> frozenset[str] | None:
         pk = UUID(doc_id) if isinstance(doc_id, str) else doc_id
@@ -84,11 +110,16 @@ class AclChecker:
         key = (doc_id, int(doc.acl_version))
         cached = self._cache.get(key)
         if cached is not None or key in self._cache:
+            # 命中：移到末尾（最近用）—— None 命中也要 move（LRU 公平）
+            self._cache.move_to_end(key)
             return cached
         groups = frozenset(
             session.scalars(select(DocAcl.group_id).where(DocAcl.doc_id == doc.doc_id))
         )
         self._cache[key] = groups
+        # LRU 淘汰：超 maxsize 时弹出最久未用（OrderedDict 首项）
+        if len(self._cache) > self._maxsize:
+            self._cache.popitem(last=False)
         return groups
 
     def check(self, session: Session, user: User, doc_id: str) -> bool:

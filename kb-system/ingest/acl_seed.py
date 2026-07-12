@@ -100,12 +100,24 @@ def group_for_source(source: str) -> str:
     return SOURCE_GROUP_MAP.get(source, "grp_general")
 
 
+def derive_groups_from_acl(session: Session, doc_id) -> list[str]:
+    """从 doc_acl 表（权威）派生某 doc 的授权组列表（去重排序）。
+
+    R1（§5.23）共享派生点：acl_groups 列和 ES acl_groups 都应从 doc_acl 表派生，
+    消除"双真值源"漂移。sync_acl_groups（批量回填列）和 refresh_acl_one（刷 ES）
+    都复用本函数，确保"表 → 列/ES"的派生逻辑只有一处真相源。
+
+    doc_acl 始终是权威（§6.1 第 3 层兜底联查本表）；acl_groups 列只是其去规范化快照。
+    """
+    return sorted(session.scalars(select(DocAcl.group_id).where(DocAcl.doc_id == doc_id)))
+
+
 def sync_acl_groups(session: Session, doc_ids: list | None = None) -> int:
     """把 doc_acl（权威）聚合回填 documents.acl_groups（去规范化快字段）。返回更新行数。
 
     progress B1：documents.acl_groups 是 ES 索引读取的去规范化字段，但 acl_seed 早先只写
     doc_acl 表、从不填此列 → ES 侧 acl_groups 全空、三层 ACL 第 2 层无数据可过滤。
-    本函数是该字段的**唯一派生点**：acl_groups = doc_acl 里该 doc 的 group_id 去重排序。
+    R1（§5.23）：派生逻辑抽到 derive_groups_from_acl，本函数与 refresh_acl_one 共用，
     doc_acl 始终是权威，此列只是其快照，避免双写漂移。
 
     doc_ids 为空则回填全部文档（首次全量补齐）；否则仅指定文档（增量赋权 / 撤销后同步）。
@@ -118,7 +130,7 @@ def sync_acl_groups(session: Session, doc_ids: list | None = None) -> int:
 
     updated = 0
     for doc in session.scalars(stmt):
-        groups = sorted(session.scalars(select(DocAcl.group_id).where(DocAcl.doc_id == doc.doc_id)))
+        groups = derive_groups_from_acl(session, doc.doc_id)
         if list(doc.acl_groups or []) != groups:
             doc.acl_groups = groups
             updated += 1
@@ -223,6 +235,7 @@ __all__ = [
     "TEST_USERS",
     "AclSeedStats",
     "classify_doc",
+    "derive_groups_from_acl",
     "group_for_source",
     "seed_acls",
     "seed_users",

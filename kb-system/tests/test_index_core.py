@@ -19,7 +19,7 @@ from index.es_store import InMemoryFullTextStore
 from index.milvus_store import InMemoryVectorStore
 from index.reconcile import reconcile
 from index.runner import run_acl_refresh
-from ingest.models import Chunk, Document
+from ingest.models import Chunk, DocAcl, Document
 from parse.storage import InMemoryParsedStorage
 
 # 含大 section（parent+child）+ 表格 + 图片，覆盖 indexable 过滤各类型
@@ -326,8 +326,11 @@ def test_refresh_acl_updates_es_without_reindex(db_session: Session) -> None:
     n_es = fts.count()
     n_vs = vs.count()
 
-    # 模拟赋权后（documents.acl_groups 变更）刷 ES
+    # 模拟赋权后（documents.acl_groups + doc_acl 表同步变更）刷 ES
     doc.acl_groups = ["grp_finance", "grp_admin"]
+    db_session.query(DocAcl).filter(DocAcl.doc_id == doc.doc_id).delete()
+    for g in ["grp_finance", "grp_admin"]:
+        db_session.add(DocAcl(doc_id=doc.doc_id, group_id=g, perm=1))
     db_session.commit()
     acl_ver_before = doc.acl_version
     ok = refresh_acl_one(session=db_session, fulltext_store=fts, doc_id=doc.doc_id)
@@ -337,7 +340,8 @@ def test_refresh_acl_updates_es_without_reindex(db_session: Session) -> None:
     assert vs.count() == n_vs
     for d in fts._docs.values():
         if d.doc_id == str(doc.doc_id):
-            assert d.acl_groups == ["grp_finance", "grp_admin"]
+            # R1：refresh 从 doc_acl 表派生（sorted），顺序是字母序非插入序
+            assert d.acl_groups == ["grp_admin", "grp_finance"]
     # C3：refresh 后 bump acl_version（第 3 层缓存失效不变量）
     assert doc.acl_version == acl_ver_before + 1
 
@@ -345,6 +349,50 @@ def test_refresh_acl_updates_es_without_reindex(db_session: Session) -> None:
     doc.is_current = False
     db_session.commit()
     assert refresh_acl_one(session=db_session, fulltext_store=fts, doc_id=doc.doc_id) is False
+
+
+def test_refresh_acl_derives_from_doc_acl_not_column(db_session: Session) -> None:
+    """R1（§5.23）：refresh_acl_one 从 doc_acl 表派生 groups，不信任 Document.acl_groups 列。
+
+    双真值源根因：原 refresh_acl_one 读 doc.acl_groups 列写 ES。若 M5 撤销只改 doc_acl 表
+    （删一行）不同步列 → 列是旧值 → ES 第 2 层用过期组 → 撞红线②。修复：从 doc_acl 表派生，
+    列与表不一致时以表为准 + 纠正列（一致性校验）。
+
+    本测试：列设旧值 ["grp_finance"]，doc_acl 表是 ["grp_finance","grp_admin"] → refresh 后
+    ES 拿到表派生值 ["grp_finance","grp_admin"]，且列被同步纠正。删派生改回读列就会红。
+    """
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+
+    # 列设旧值（模拟"只改表没同步列"的 bug 场景）
+    doc.acl_groups = ["grp_finance"]
+    # doc_acl 表是权威新值（grp_finance + grp_admin）
+    db_session.query(DocAcl).filter(DocAcl.doc_id == doc.doc_id).delete()
+    for g in ["grp_admin", "grp_finance"]:
+        db_session.add(DocAcl(doc_id=doc.doc_id, group_id=g, perm=1))
+    db_session.commit()
+
+    ok = refresh_acl_one(session=db_session, fulltext_store=fts, doc_id=doc.doc_id)
+    assert ok
+
+    # R1 核心：ES 拿到的是 doc_acl 表派生值（排序后），而非列的旧值
+    for d in fts._docs.values():
+        if d.doc_id == str(doc.doc_id):
+            assert d.acl_groups == ["grp_admin", "grp_finance"], (
+                "ES 应从 doc_acl 表派生，而非读旧列"
+            )
+    # 一致性校验：列被同步纠正为表派生值（refresh_acl_one 已改 doc.acl_groups，未 commit）
+    assert list(doc.acl_groups) == ["grp_admin", "grp_finance"], "列应被同步纠正"
 
 
 def test_run_acl_refresh_persists_acl_version_across_session(

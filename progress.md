@@ -4,7 +4,7 @@
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
 | 更新日期 | 2026-07-12 |
-| 当前阶段 | **M4 Phase 2g 300 golden 骨架 + grep_smoke 真标**（§5.22）：M4 Phase 2 收尾三项全部交付（TEI 优化 §5.20 / HyDE §5.21 / golden §5.22）。本轮补 `_build_golden.py` 真跑逻辑（sample_stratified 分层抽样 + write_candidates + 可注入 qa_generator/manifest/content_reader，RAGAS 真跑留 NotImplementedError 接入点）；趁全栈在线给 grep_smoke 5 条补真实 gold（BERT/UTF-8/docker-compose/MPa/UUID，来自 ES phrase 搜索，原骨架 ERR-4021 等在语料中不存在）。ACL 维度核验：gold 标注用 u_admin，run_eval 评估也用 u_admin，权限一致无 recall 虚低。自审一轮聚焦 review（3 nit 全修）。531 passed。下一站：M5 前置（R1 ACL 双真值源 / R2 缓存无淘汰 / R6 clearance 生产降级）/ Milvus dense 索引调优 |
+| 当前阶段 | **M5 前置三条安全风险修复 R1/R2/R6**（§5.23）：M4 Phase 2 收尾后处理登记在案的 §7 #11-13 三条 M5 前置安全风险，全部触及权限/ACL 层。①**R1 ACL 双真值源**：`refresh_acl_one` 改从 doc_acl 表派生（新函数 `derive_groups_from_acl` 共享派生点），不再信任 `Document.acl_groups` 列，列与表不一致时以表为准纠正 + warning，N2 不变量保留；②**R2 缓存无淘汰**：AclChecker 裸 dict 改 OrderedDict 手写 LRU（maxsize=4096，零新依赖），None 语义保留，不影响撤销即时生效；③**R6 clearance 生产降级**：load_user 读 app_env，非 dev 未知用户抛 ValueError（fail-fast），dev 下 warning + clearance=0。自审**两轮循环收敛**（R1：__all__ 漏加/比较改 sorted 消 noisy warning → R2 无新问题）。537 passed。**M5 前置清零，可进 M5 主体**。下一站：M5 安全验收（撤销传播/PII/注入/审计）/ M4 剩余价值验收（300 golden/Milvus dense/HyDE 语义） |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -83,7 +83,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🟢 **双写达成 / 对账单次零差** | ✅ 全量 chunking（319k）+ dedup（20,265 dup）+ 全量 embedding 双写 Milvus/ES + 对账 **PG=Milvus=ES=260,972 一致**（§5.10）。⚠ 「连续 3 天零差异」需 job 化定时跑（单次已过）；p95<300ms 属 M4 混合检索基准（本轮仅冒烟：dense 单查 338ms 冷、BM25 命中相关）。见 §5.10 |
 | M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **Phase 2g golden 骨架** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat（§5.14）；Phase 2b grep 路由 + eval 门禁（§5.16）；整体审视补强（§5.17）；Phase 2c SSE 流式 /chat/stream（§5.18）；Phase 2d p95 压测 + 三路检索并行（§5.19）；Phase 2e TEI 并发优化（§5.20）；Phase 2f 单轮 HyDE 骨架（§5.21）；**Phase 2g golden 骨架 + grep_smoke 真标**（§5.22）。**M4 Phase 2 三项收尾全部交付**。自审五轮+三轮+两轮+三轮+两轮+两轮+一轮循环收敛。531 passed。M4 剩余价值验收（HyDE 语义/300 golden 达标证据/Milvus dense 调优）属后续 |
-| M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
+| M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | 🟡 **前置清零，待主体** | M5 前置三条安全风险（R1 ACL 双真值源 / R2 缓存无淘汰 / R6 clearance 生产降级，§7 #11-13）**全部修复**（§5.23）。可进 M5 主体：撤销传播完整链路 / PII / 注入纵深 / 审计 6 类 |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
 | M7 影子达标 | W13 | 私有栈 ≥ 云基线 90% | ⬜ 未开始 | 课题可简化 |
 | M8 切换完成 | W14 | 金丝雀 100%，云 API 零流量 | ⬜ 未开始 | 课题可简化 |
@@ -1026,6 +1026,59 @@ grep_smoke gold 经 `_load_golden` 解析验证（5 条全有 gold，格式正�
 
 ---
 
+## §5.23 M5 前置：三条安全风险修复 R1/R2/R6（2026-07-12）
+
+M4 Phase 2 收尾后，处理登记在案的三条 M5 前置安全风险（§7 #11-13）。这三条都触及权限/ACL 层，是进 M5 安全验收的硬前提。全部 TDD + 自审两轮循环收敛。
+
+### R1：ACL 双真值源 → refresh_acl_one 从 doc_acl 表派生（§7 #11）
+
+**根因**：`index/core.py:refresh_acl_one` 读 `Document.acl_groups` **列**写 ES，但 `doc_acl` 表才是权威（`acl_seed.sync_acl_groups` 是列的唯一派生点）。若 M5 撤销只改 doc_acl 表不同步列 → 列是旧值 → ES 第 2 层用过期组 → **撞红线②（撤销即时生效）**。
+
+**修复**：
+- 新增 `ingest/acl_seed.py:derive_groups_from_acl(session, doc_id)` 共享派生函数（从 doc_acl 表 select group_id + sorted），`sync_acl_groups` 和 `refresh_acl_one` 都复用它——"表 → 列/ES"派生逻辑只有一处真相源。
+- `refresh_acl_one` 改为从 doc_acl 表派生（不信任列），列与表不一致时以表为准纠正列 + log warning（一致性校验，暴露"只改表没同步列"的 bug）。比较用 sorted（避免"集合一致仅顺序不同"触发 noisy warning）。
+- **N2 不变量保留**：先 PG（派生 + 纠正列 + bump version）后写 ES——ES 失败时 runner rollback 整体回滚 PG，两者都不变。
+
+**TDD**：`test_refresh_acl_derives_from_doc_acl_not_column`——列设旧值 `["grp_finance"]`、doc_acl 表是新值 `[grp_admin,grp_finance]` → refresh 后 ES 拿到表派生值 + 列被纠正。删派生改回读列就会红。
+
+### R2：AclChecker 缓存无淘汰 → OrderedDict LRU（§7 #12）
+
+**根因**：`authz/core.py:AclChecker._cache` 裸 dict，`(doc_id, acl_version)` bump 新 key 旧 key 永不回收 → 进程级单例长生命周期内存无限增长。安全侧 OK（红线② 满足，新 version→新 key→重查 PG），生产化前需淘汰。
+
+**修复**：改 `collections.OrderedDict` 手写 LRU（零新依赖，贴合仓库"标准库优先"风格）：
+- `__init__(maxsize=4096)`（默认值，12 处 `AclChecker()` 调用零改动）
+- 命中（含 None 命中）`move_to_end`；setitem 后超 maxsize `popitem(last=False)` 淘汰最久未用
+- **None 语义保留**：doc 不存在/非当前也缓存 None（避免反复回查 PG），None 参与 LRU 公平淘汰
+- 淘汰旧 version key 不影响撤销即时生效（新 version 仍 miss→重查 PG）
+
+**TDD**：3 测试——LRU 淘汰最久未用（maxsize=3 查 4 doc）/ None 语义保留 / 命中 move_to_end 防误淘汰。
+
+### R6：load_user clearance 生产降级 → prod 抛异常（§7 #13）
+
+**根因**：`authz/core.py:load_user` 未知用户 clearance=0 静默。生产部署后所有真实用户不在 TEST_USERS → clearance=0，若管理员误设高密级文档 classification=0 当公开 → **撞红线①**。
+
+**修复**：`load_user` 读 `get_settings().app_env`（函数内懒加载，无循环 import）：
+- `app_env != "dev"` 且未知用户 → 抛 `ValueError`（fail-fast，拒绝静默 clearance=0）
+- `app_env == "dev"` → 保持 clearance=0 + `logger.warning`（dev/评估容忍）
+- 已知用户不受影响
+
+**异常传播**：ValueError ∈ `_PROGRAMMING_BUG_EXC`，经 `_run_chat`/`_stream_chat` 的 `except _PROGRAMMING_BUG_EXC: raise` 显式 re-raise（不降级为假拒答，对齐 E1 原则）。
+
+**TDD**：2 测试——prod 未知用户抛 ValueError（monkeypatch get_settings 设 prod）/ dev 未知用户保持 clearance=0 + warning。
+
+### 自审：两轮循环收敛
+- **第 1 轮**：无 🔴blocking；2 🟡important（`derive_groups_from_acl` 漏加 `__all__` / 一致性校验比较改 sorted 消 noisy warning）+ 1 ⚠️存疑（pre-existing：共享 checker 的 OrderedDict 并发非线程安全，不影响 check() 正确性）。2 important 全修。
+- **第 2 轮**（查修复副作用）：无 🔴/🟡/🟢 新问题。sorted 比较的语义变化（列含重复 group 会被纠正去重）确认为预期行为；N2 不变量/None 语义/三层 ACL 未触及。
+
+### 最终验证
+ruff check 全过；**`python -m pytest` = 537 passed**（基线 531 + R1/R2/R6 新增 6：R2×3 + R6×2 + R1×1）。
+
+**M5 前置清零**：§7 #11-13 三条风险全部修复（标 ✅）。可正式进 M5 安全验收（撤销传播完整链路 / PII / 注入纵深 / 审计 6 类）。
+
+**下一步**：M5 安全验收主体，或 M4 剩余价值验收（300 golden / Milvus dense 调优 / HyDE 语义）。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成
@@ -1089,9 +1142,9 @@ grep_smoke gold 经 `_load_golden` 解析验证（5 条全有 gold，格式正�
 | 8 | `sha256 UNIQUE` 约束与版本治理设计冲突 | 内容变=新文档，version 字段无法 bump | ✅ **schema 已对齐**（migration 0003：`logical_key`/`is_current` + 复合唯一 `UNIQUE(logical_key, version)` + 部分唯一索引；ORM + 设计文档 §3.3.1/§5.5 + v2 §4.4 同步改"多行版本+is_current 指针切换"模型；ingest_one 加 `logical_key` 兜底取 sha256，dedup 分支不动）。reingest 代码（logical_key 命中但 sha256 不同 → 新版本插入+指针切换）留私有化阶段（连接器提供真实业务键时）。M3 影响：对账 job count 过滤升级为 `is_current AND indexed`（老版本 chunk 不计入对账基数），此 row 不再是 M3 阻塞项 |
 | 9 | FastParser 字号启发式把页码（"N / 264"）误升成 `### 标题`，实测 ~40% cninfo 年报中招（每份 100–291 个），污染 chunking 依赖的 H1–H3 结构 | 命中 M2 标题层级 DoD ≥90% + M3 chunking 切分 | ✅ **已修（2026-07-10）**：`parse/parsers/fast.py` 源头丢弃页码 furniture（`_is_page_furniture`，兼容 `N/M`/`第N页`/`- 5 -`）+ clean 兜底规则 `remove_page_furniture`；3 份实测 291/225/128→0，残留裸页码 0；768 份 fast-path cninfo 已重解析（7 份 VLM 产出无此问题，保持）。回归测试 fast +9 / clean +3 |
 | 10 | `test_dedup.py::test_dedup_marks_near_duplicates` 全量套件里偶发失败、单跑必过（既有 flaky） | 测试可信度（非功能缺陷） | ✅ **已修（2026-07-10，见 §7.3 D4）**：根因是 dedup 保留者用 `sorted(uuid)`、uuid4 随机 → 谁被保留波动。保留者策略改为按 `chunk.seq` 最小（语义"保留首个"）+ chunk_id 兜底，确定性；新增 5 轮重跑护栏测试。全量套件连跑 5 次零抖动 |
-| 11 | **ACL 双真值源**（整体审视 R1，§5.17）：ES 第 2 层读 `Document.acl_groups` 列，PG 第 3 层读 `doc_acl` 表。设计意图是 doc_acl 权威 + acl_groups 派生缓存，但 `refresh_acl_one` 假设调用方已同步 acl_groups 列 | M5 撤销传播若只改 doc_acl 表不同步列 → ES 第 2 层用过期组过滤 | ⏸ **M5 前置**：M5 实现撤销传播时 `refresh_acl_one` 从 doc_acl 实时派生 acl_groups（而非信任 Document.acl_groups 列），或加运行时一致性校验。当前非阻塞（M5 未开始，refresh_acl_one 调用方 acl_seed 已同步） |
-| 12 | **AclChecker 缓存无淘汰**（整体审视 R2，§5.17）：`authz/core.py:77` 裸 dict，key=(doc_id,acl_version)，bump 新增 key 旧 key 永不回收，进程级单例长生命周期内存无限增长 | 内存泄漏（安全侧 OK：红线2 满足，新 version→新 key→重查） | ⏸ **M5 前置**：生产化前加 LRU/TTL（如 cachetools.LRUCache）。1000 份 + dev 期影响小 |
-| 13 | **load_user clearance 生产降级**（整体审视 R6，§5.17）：未知用户 clearance=0（静默），生产部署后所有真实用户 clearance=0 | 若管理员误把高密级文档 classification 设 0 当公开 → 撞红线① | ⏸ **M5 前置**：`APP_ENV!=dev` 时走 TEST_USERS 回退应告警/抛异常，而非静默 0 |
+| 11 | **ACL 双真值源**（整体审视 R1，§5.17）：ES 第 2 层读 `Document.acl_groups` 列，PG 第 3 层读 `doc_acl` 表。设计意图是 doc_acl 权威 + acl_groups 派生缓存，但 `refresh_acl_one` 假设调用方已同步 acl_groups 列 | M5 撤销传播若只改 doc_acl 表不同步列 → ES 第 2 层用过期组过滤 | ✅ **已修（§5.23）**：`refresh_acl_one` 改从 doc_acl 表派生（新函数 `derive_groups_from_acl` 共享派生点），列与表不一致时以表为准纠正列 + warning（一致性校验）。`sync_acl_groups` 复用同函数。N2 不变量保留 |
+| 12 | **AclChecker 缓存无淘汰**（整体审视 R2，§5.17）：`authz/core.py:77` 裸 dict，key=(doc_id,acl_version)，bump 新增 key 旧 key 永不回收，进程级单例长生命周期内存无限增长 | 内存泄漏（安全侧 OK：红线2 满足，新 version→新 key→重查） | ✅ **已修（§5.23）**：改 OrderedDict 手写 LRU（maxsize=4096，命中 move_to_end，超限 popitem(last=False)），零新依赖。None 语义保留。淘汰旧 version key 不影响撤销即时生效 |
+| 13 | **load_user clearance 生产降级**（整体审视 R6，§5.17）：未知用户 clearance=0（静默），生产部署后所有真实用户 clearance=0 | 若管理员误把高密级文档 classification 设 0 当公开 → 撞红线① | ✅ **已修（§5.23）**：`APP_ENV!=dev` 时未知用户抛 ValueError（fail-fast），dev 下保持 clearance=0 + warning。ValueError 经 `_PROGRAMMING_BUG_EXC` 显式 re-raise 不降级为假拒答 |
 
 ---
 
@@ -1203,8 +1256,8 @@ grep_smoke gold 经 `_load_golden` 解析验证（5 条全有 gold，格式正�
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M4 检索 Phase 2d | `kb-system/` | 13 目录（+ grep_router/faithfulness/_build_golden/_stream_probe/load_test），M0 基座 + M1 入库 + M2 四路解析 + clean + M3 chunk + index 双写 + **M4 检索核心 + Phase 2a 生成溯源 + Phase 2b grep 路由 + eval 门禁 + 整体审视补强 + Phase 2c SSE 流式 + Phase 2d p95 压测+双引擎并行**（retrieval + authz + gen + eval，499 单测）；全量索引 260,972 对账一致；retrieve() 三路并行 + grep 第三路召回 + /chat 非流式 + /chat/stream 流式 + eval 门禁 + p95 压测；自审五轮+三轮+两轮+三轮循环收敛；下一步查询理解/真跑标注/TEI 优化 |
+| 系统代码 | M5 前置修复 | `kb-system/` | 14 目录（+ hyde/grep_router/faithfulness/_build_golden/_stream_probe/load_test），M0 基座 + M1 入库 + M2 四路解析 + clean + M3 chunk + index 双写 + **M4 检索核心 + Phase 2a-g（生成溯源/grep/eval 门禁/SSE 流式/p95 并行/TEI 优化/HyDE/golden 骨架）+ M5 前置 R1/R2/R6 安全修复**（retrieval + authz + gen + eval + index，537 单测）；全量索引 260,972 对账一致；retrieve() 三路并行 + rerank 批并发 + HyDE 二次检索 + grep 第三路召回 + /chat 非流式 + /chat/stream 流式 + eval 门禁 + p95 压测；AclChecker LRU + refresh_acl_one 派生 + load_user prod 降级；自审历轮循环收敛；下一步 M5 主体/M4 价值验收 |
 
 ---
 
-*本文档随项目进展持续更新。下次更新节点：M4 Phase 2 续（查询理解 HyDE；300 golden 真跑标注 + RAGAS 候选生成；grep match_phrase ik 分词真 ES 集成测试；TEI 并发优化；locust 峰值 2×10min 压测）或 M5 安全验收（R1 双真值源统一 / R2 缓存 LRU / R6 clearance 生产告警，§7 #11-13）。*
+*本文档随项目进展持续更新。下次更新节点：M5 安全验收主体（撤销传播完整链路 / PII Presidio / 注入纵深六项 / 审计 6 类 action）或 M4 剩余价值验收（300 golden 真跑标注 + RAGAS / HyDE 语义提升验证 / Milvus dense 索引调优 / locust 峰值压测）。*

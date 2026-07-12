@@ -72,12 +72,21 @@ def build_prompt(query: str, hits: list[RetrievedChunk]) -> list[Message]:
 
     hits 按 score 降序编号 [1]…[N]。编号锚定 child chunk（text 字段），parent_text
     作上下文衬托。parent_text 为空时省略上下文行。
+
+    整体审视 R3：共享 parent 去重——同一 parent_text 只在首个（编号最小、score 最高）
+    引用它的 chunk 里展开，后续共享该 parent 的 chunk 省略上下文行。section 下多 child
+    命中时，retrieve 把同一 parent_text 拼进每个 child（attach_parents），若全展开会重复
+    N 次 → token 浪费 + 可能撞生成层长度上限。去重不丢内容（child 正文都保留）、不改编号
+    锚定（仍锚 child）。parent_text 为空（""）不占去重位（空本就省略上下文行）。
     """
     ordered = order_hits(hits)
+    seen_parents: set[str] = set()
     blocks: list[str] = []
     for idx, h in enumerate(ordered, 1):
         lines = [f'<document id="{idx}">']
-        if h.parent_text:
+        # 去重：parent_text 非空且首次出现才展开
+        if h.parent_text and h.parent_text not in seen_parents:
+            seen_parents.add(h.parent_text)
             lines.append(f"{_PARENT_PREFIX}{_escape(h.parent_text)}")
         lines.append(_escape(h.text))
         lines.append("</document>")

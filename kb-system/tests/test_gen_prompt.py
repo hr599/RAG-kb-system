@@ -190,3 +190,70 @@ def test_order_hits_does_not_mutate_input() -> None:
     original_ids = [h.chunk_id for h in hits]
     order_hits(hits)
     assert [h.chunk_id for h in hits] == original_ids
+
+
+# ── 整体审视 R3：共享 parent 文本去重（防生成层上下文重复膨胀）──
+# 问题：attach_parents 把同一 parent_text 拼进每个共享该 parent 的 child（section 下多 child
+# 命中时）。build_prompt 若全展开，同一 parent 文本在 prompt 里重复 N 次 → token 浪费 +
+# 可能撞生成层长度上限。修法：同一 parent_text 只在首个引用它的 chunk 展开，后续省略。
+
+
+def test_build_prompt_dedups_shared_parent() -> None:
+    """R3：多个 child 共享同一 parent_text → parent 只出现一次（首个引用的 chunk）。
+
+    场景：3 个 child 同属一个 section（parent_text 相同），retrieve 命中多个。
+    build_prompt 应只在编号最小（score 最高）的 chunk 里展开 parent，其余省略上下文行。
+    """
+    shared_parent = "这是同一章节的parent上下文"
+    hits = [
+        _hit("c1", 0.9, "child1正文", parent_text=shared_parent),
+        _hit("c2", 0.85, "child2正文", parent_text=shared_parent),
+        _hit("c3", 0.8, "child3正文", parent_text=shared_parent),
+    ]
+    msgs = build_prompt("q", hits)
+    user = msgs[1].content
+    # parent 文本只出现 1 次（去重）
+    assert user.count(shared_parent) == 1
+    # 3 个 child 正文都在（去重不丢内容）
+    assert "child1正文" in user
+    assert "child2正文" in user
+    assert "child3正文" in user
+    # 3 个 document 块都在（parent 去重不影响 chunk 编号）
+    assert user.count("<document ") == 3
+
+
+def test_build_prompt_different_parents_all_shown() -> None:
+    """R3：不同 parent_text 不被误去重（各自都展开）。
+
+    守护去重逻辑只对"相同内容"生效——不同 parent 都应出现。
+    """
+    hits = [
+        _hit("c1", 0.9, "child1", parent_text="parentA上下文"),
+        _hit("c2", 0.8, "child2", parent_text="parentB上下文"),
+    ]
+    msgs = build_prompt("q", hits)
+    user = msgs[1].content
+    assert "parentA上下文" in user
+    assert "parentB上下文" in user  # 不同 parent 都展开
+
+
+def test_build_prompt_dedup_preserves_first_by_score_order() -> None:
+    """R3：去重保留首个（score 最高、编号最小）的 parent 展开。
+
+    守护"首个"的定义是 order_hits 后的首个（编号最小），而非输入序。
+    """
+    shared = "共享parent"
+    hits = [
+        _hit("low", 0.3, "低分child", parent_text=shared),
+        _hit("high", 0.9, "高分child", parent_text=shared),
+    ]
+    msgs = build_prompt("q", hits)
+    user = msgs[1].content
+    # high（0.9）是 id="1"，parent 应在 high 的块里展开
+    # low（0.3）是 id="2"，parent 被去重省略
+    assert user.count(shared) == 1
+    # parent 出现在 id="1" 块内（high 的块）
+    id1_idx = user.index('id="1"')
+    id2_idx = user.index('id="2"')
+    parent_idx = user.index(shared)
+    assert id1_idx < parent_idx < id2_idx

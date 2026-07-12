@@ -4,13 +4,17 @@ Phase 2a 非流式：同步调用 chat-main（OpenAI 兼容端点）返回完整
 对齐 office_synth 的裸 httpx 调用模式（POST {litellm_base_url}/v1/chat/completions，
 model="chat-main"，master_key header）。
 
-Phase 2b 将上 SSE 流式（acompletion stream=True + sse-starlette），届时扩展 Protocol。
+Phase 2c 流式：generate_stream（async generator，httpx.AsyncClient.stream），
+只 yield 正文 content token（delta.content），丢弃 reasoning_content（用户决策：推理过程
+不推前端）。引用后校验留到流结束后整段做（/chat/stream 的 done 事件，复用 verify_answer）。
 复用 httpx.Client 连接池（对齐 embedder/reranker 懒加载风格）。
 """
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Protocol
 
 from gen.prompt import Message
@@ -29,6 +33,8 @@ class Generator(Protocol):
     """生成抽象：messages → 完整答案字符串（Phase 2a 非流式）。"""
 
     def generate(self, messages: list[Message]) -> str: ...
+
+    def generate_stream(self, messages: list[Message]) -> AsyncIterator[str]: ...
 
 
 class LiteLLMGenerator:
@@ -52,6 +58,7 @@ class LiteLLMGenerator:
         self._max_tokens = max_tokens
         self._timeout = timeout
         self._client: httpx.Client | None = None  # 懒加载复用连接池
+        self._aclient: httpx.AsyncClient | None = None  # 流式异步 client（Phase 2c）
 
     def _c(self):  # type: ignore[no-untyped-def]
         import httpx
@@ -59,6 +66,14 @@ class LiteLLMGenerator:
         if self._client is None:
             self._client = httpx.Client(timeout=self._timeout)
         return self._client
+
+    def _ac(self):  # type: ignore[no-untyped-def]
+        """异步 client 懒加载（流式用，Phase 2c）。与同步 _c() 平行。"""
+        import httpx
+
+        if self._aclient is None:
+            self._aclient = httpx.AsyncClient(timeout=self._timeout)
+        return self._aclient
 
     @classmethod
     def from_settings(cls, settings) -> LiteLLMGenerator:  # type: ignore[no-untyped def]
@@ -103,6 +118,58 @@ class LiteLLMGenerator:
             )
         return content
 
+    async def generate_stream(self, messages: list[Message]) -> AsyncIterator[str]:
+        """流式生成（Phase 2c）：async generator，yield 正文 content token。
+
+        GLM-5.2 是推理模型，流式 chunk 的 delta 可能含 reasoning_content（推理过程）和
+        content（正文）两个字段，时序不同（reasoning 通常先吐、可能很长）。用户决策：只推
+        正文 content，reasoning_content 丢弃不推前端。
+
+        OpenAI 兼容 SSE 格式：每行 `data: {json}`，末尾 `data: [DONE]`。json 含
+        choices[0].delta.content（增量正文）。首 chunk 通常 delta 只有 role 无 content（跳过）。
+
+        异常防御对齐 F2：畸形 chunk（缺 choices/delta）→ GeneratorError（上层降级为 error 事件），
+        不让 KeyError/IndexError 冒泡。连接错误/超时由 httpx 抛，上层 catch 降级。
+        """
+        payload = {
+            "model": self._model,
+            "messages": [m.to_dict() for m in messages],
+            "max_tokens": self._max_tokens,
+            "stream": True,
+        }
+        headers = {"Authorization": f"Bearer {self._key}"}
+        import httpx
+
+        client = self._ac()
+        try:
+            async with client.stream(
+                "POST", f"{self._base}/v1/chat/completions", json=payload, headers=headers
+            ) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[len("data:") :].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                        delta = chunk["choices"][0]["delta"]
+                    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+                        raise GeneratorError(
+                            f"流式响应结构异常，无法解析 delta（line={data_str!r}）：{e}"
+                        ) from e
+                    # 只取正文 content，丢弃 reasoning_content（用户决策）
+                    content = delta.get("content")
+                    if content:
+                        yield content
+        except httpx.HTTPStatusError:
+            # HTTP 错误码（4xx/5xx）冒泡，上层 _chat_core catch httpx.HTTPError 降级
+            raise
+        except httpx.HTTPError as e:
+            # 连接错误/超时/读取错误 → GeneratorError（上层降级为 error 事件）
+            raise GeneratorError(f"流式生成连接失败：{type(e).__name__}") from e
+
 
 class FakeGenerator:
     """离线生成替身：按检索结果拼确定性带编号答案，零网络。
@@ -126,6 +193,21 @@ class FakeGenerator:
             summary = lines[0][:60] if lines else body[:60]
             sentences.append(f"{summary}[{doc_id}]。")
         return "".join(sentences) if sentences else "根据检索结果无法回答该问题。"
+
+    async def generate_stream(self, messages: list[Message]) -> AsyncIterator[str]:
+        """流式替身（Phase 2c）：复用 generate 拿完整答案，按句号切 token yield。
+
+        供 /chat/stream 端到端流式测试（验事件序列），零网络。切分粒度按句（含句末标点），
+        模拟真实流式的"逐句产出"节奏——前端 token 事件累积后应能拼回完整答案。
+        """
+        import re
+
+        full = self.generate(messages)
+        # 按句末标点切分，保留标点（中文句号/问号/叹号 + 英文 period）
+        parts = re.split(r"(?<=[。！？.])\s*", full)
+        for part in parts:
+            if part.strip():
+                yield part
 
 
 __all__ = ["FakeGenerator", "Generator", "GeneratorError", "LiteLLMGenerator"]

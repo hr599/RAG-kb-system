@@ -2,25 +2,31 @@
 
 M4 Phase 1：/health + POST /retrieve（混合检索 + 三层 ACL + rerank + 回填 parent，非流式）。
 M4 Phase 2a：POST /chat（非流式端到端问答：检索 → 编号引用生成 → 引用后校验 → 拒答）。
+M4 Phase 2c：POST /chat/stream（SSE 流式：refused/token/done/error 事件，只推正文 content，
+    reasoning_content 丢弃；引用后校验留 done 事件后整段做，复用 verify_answer）。
 
 后续阶段交付物（v2 §5）：
-    - SSE 流式 /chat（Phase 2b：token/citation/done 事件 + sse-starlette）
-    - agentic grep 工具（v2 §5.3）
+    - agentic grep 工具（v2 §5.3，当前确定性路由已替代）
     - 查询理解 rewrite/HyDE（按需，v2 §5.2）
+    - p95 压测 / 300 golden 真跑标注
+
 
 启动：uvicorn retrieval.main:app --reload
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
+from collections.abc import AsyncIterator
 from typing import Literal
 
 from fastapi import FastAPI
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from starlette.responses import StreamingResponse
 
 app = FastAPI(
     title="kb-system retrieval",
@@ -301,16 +307,16 @@ def _chat_core(result, query, generator, nli_judge) -> ChatResponse:  # type: ig
         )
 
 
-def _run_chat(req: ChatRequest) -> ChatResponse:
-    """端到端问答（Phase 2a 非流式）：检索 → _chat_core（生成/校验/拒答）。
+def _retrieve_for_chat(req: ChatRequest, session):  # type: ignore[no-untyped-def]
+    """共享检索逻辑（/chat 与 /chat/stream 复用，Phase 2c 抽出）。
 
-    流程：load_user → retrieve() → _chat_core（refused? 拒答 : build_prompt → generate → verify）。
+    组装 cfg + load_user + retrieve()。不含异常处理（调用方按流式/非流式各自适配）。
+    返回 RetrieveResult。调用方负责 session 生命周期（retrieve 完成后即可关闭——生成/校验
+    不碰 PG）。
     """
     from authz.core import load_user
-    from gen.refusal import RETRIEVAL_UNAVAILABLE
     from retrieval.core import RetrieveConfig, retrieve
 
-    log = logging.getLogger(__name__)
     _components.ensure()
     cfg = RetrieveConfig(
         rrf_k=_components.cfg.rrf_k,
@@ -320,22 +326,33 @@ def _run_chat(req: ChatRequest) -> ChatResponse:
         rerank_min_score=_components.cfg.rerank_min_score,
         use_grep="auto",  # /chat 默认 auto（编号类查询经 grep 增强召回）
     )
+    user = load_user(session, req.user_id)
+    return retrieve(
+        session=session,
+        storage=_components.storage,
+        embedder=_components.embedder,
+        vector_store=_components.vector_store,
+        fulltext_store=_components.fulltext_store,
+        reranker=_components.reranker,
+        checker=_components.checker,
+        user=user,
+        query=req.query,
+        cfg=cfg,
+    )
+
+
+def _run_chat(req: ChatRequest) -> ChatResponse:
+    """端到端问答（Phase 2a 非流式）：检索 → _chat_core（生成/校验/拒答）。
+
+    流程：load_user → retrieve() → _chat_core（refused? 拒答 : build_prompt → generate → verify）。
+    """
+    from gen.refusal import RETRIEVAL_UNAVAILABLE
+
+    log = logging.getLogger(__name__)
     session = _components.session_local()
     try:
         try:
-            user = load_user(session, req.user_id)
-            result = retrieve(
-                session=session,
-                storage=_components.storage,
-                embedder=_components.embedder,
-                vector_store=_components.vector_store,
-                fulltext_store=_components.fulltext_store,
-                reranker=_components.reranker,
-                checker=_components.checker,
-                user=user,
-                query=req.query,
-                cfg=cfg,
-            )
+            result = _retrieve_for_chat(req, session)
         except _PROGRAMMING_BUG_EXC:
             # 审视 E1：编程 bug 冒泡（与 _chat_core H2 原则一致），不被吞成假拒答
             raise
@@ -353,6 +370,105 @@ def _run_chat(req: ChatRequest) -> ChatResponse:
 async def chat_endpoint(req: ChatRequest) -> ChatResponse:
     """端到端问答（Phase 2a 非流式）：检索 → 编号引用生成 → 引用后校验 → 拒答。
 
-    同步管线在线程池跑。Phase 2b 将改为 SSE 流式（token/citation/done 事件）。
+    同步管线在线程池跑。流式见 POST /chat/stream（Phase 2c）。
     """
     return await run_in_threadpool(_run_chat, req)
+
+
+# ── Phase 2c：SSE 流式 /chat/stream ──
+
+
+def _sse(event: str, payload: dict | None = None) -> str:
+    """格式化单个 SSE 事件（data: {json}\\n\\n）。
+
+    event 类型：refused / token / done / error。payload 合并 event 字段。
+    """
+    body = {"event": event, **(payload or {})}
+    return f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
+
+
+async def _stream_chat(req: ChatRequest) -> AsyncIterator[str]:
+    """SSE 流式问答（Phase 2c）：refused → token → done/error 事件序列。
+
+    流程：
+    1. retrieve（线程池，同步）→ 拒答则 yield refused 事件并结束
+    2. generate_stream（async）→ 逐 token yield，累积完整 answer
+    3. done：verify_answer 整段校验 → yield done 事件（citations/chunks/n_degraded）
+    4. 异常：检索基础设施失败 / 生成失败 → yield error 事件（不泄漏 chunks）
+
+    reasoning_content 由 generate_stream 丢弃（用户决策），verify 留 done 后整段（复用
+    verify_answer 签名，流式逐句增量会因 token 未完句误判）。
+    """
+    import httpx
+
+    from gen.client import GeneratorError
+    from gen.prompt import build_prompt, order_hits
+    from gen.refusal import refusal_message
+    from gen.verify import verify_answer
+
+    log = logging.getLogger(__name__)
+    _components.ensure()
+    session = _components.session_local()
+    # retrieve 段（线程池同步）——retrieve 完成后 session 即可关闭（generate/verify 不碰 PG）
+    try:
+        result = await run_in_threadpool(_retrieve_for_chat, req, session)
+    except _PROGRAMMING_BUG_EXC:
+        session.close()
+        raise
+    except Exception as e:  # noqa: BLE001 — 基础设施异常降级为 error 事件
+        log.warning("流式检索失败：%s", type(e).__name__)
+        session.close()
+        yield _sse("error", {"reason": "retrieval_unavailable"})
+        return
+    session.close()
+
+    # 拒答：检索无有效结果 → refused 事件（早发，不进入生成）
+    if result.refused:
+        yield _sse("refused", {"answer": refusal_message(result)})
+        return
+
+    # 编号→chunk 回溯（与 done 事件一起发，供前端从 [n] 回溯到 chunk_id）
+    chunks = [ChunkRefOut(chunk_id=h.chunk_id, doc_id=h.doc_id) for h in order_hits(result.hits)]
+
+    messages = build_prompt(req.query, result.hits)
+    collected: list[str] = []
+    try:
+        async for token in _components.generator.generate_stream(messages):
+            collected.append(token)
+            yield _sse("token", {"content": token})
+    except (httpx.HTTPError, GeneratorError) as e:
+        # 生成中途失败 → error 事件（对齐 _chat_core 降级，不泄漏 chunks）
+        log.warning("流式生成失败：%s", type(e).__name__)
+        yield _sse("error", {"reason": "generation_unavailable"})
+        return
+
+    # done：整段校验（verify_answer 接收完整 answer，复用现有逻辑）
+    raw_answer = "".join(collected)
+    verified = verify_answer(raw_answer, result.hits, nli_judge=_components.nli_judge)
+    yield _sse(
+        "done",
+        {
+            "citations": [
+                {
+                    "sentence": c.sentence,
+                    "refs": c.refs,
+                    "passed": c.passed,
+                    "reason": c.reason,
+                    "overlap_score": c.overlap_score,
+                }
+                for c in verified.claims
+            ],
+            "chunks": [c.model_dump() for c in chunks],
+            "n_degraded": verified.n_degraded,
+        },
+    )
+
+
+@app.post("/chat/stream")
+async def chat_stream_endpoint(req: ChatRequest):
+    """SSE 流式问答（Phase 2c）。
+
+    返回 text/event-stream：refused → token(0..N) → done/error 事件。
+    只推正文 content（reasoning_content 丢弃）；引用后校验留 done 事件后整段做。
+    """
+    return StreamingResponse(_stream_chat(req), media_type="text/event-stream")

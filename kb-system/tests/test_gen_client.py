@@ -242,3 +242,186 @@ def test_generator_finish_reason_length_warns(caplog) -> None:
     assert any(
         r.levelno == logging.WARNING and "length" in r.message.lower() for r in caplog.records
     )
+
+
+# ── Phase 2c：流式生成 generate_stream ──
+
+
+def _sse_lines(*chunks: dict) -> bytes:
+    """把若干 chunk dict 编码成 OpenAI 兼容 SSE 字节流（data: {json}\\n\\n 逐行）+ [DONE]。
+
+    每个 chunk 是一个 choices[0].delta 对象。模拟 LiteLLM 真实流式响应格式。
+    """
+    import json
+
+    lines = []
+    for delta in chunks:
+        lines.append("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n")
+    lines.append("data: [DONE]\n")
+    return "".join(lines).encode("utf-8")
+
+
+def test_litellm_generate_stream_yields_content_tokens() -> None:
+    """Phase 2c：generate_stream 逐 token yield 正文 content。
+
+    mock 3 个 chunk（content 分别是"研发"/"费用"/"为100万[1]。"）→ yield 序列拼回 = 完整正文。
+    """
+    import asyncio
+
+    gen = LiteLLMGenerator("http://litellm:4000", "sk-test")
+    gen._aclient = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                content=_sse_lines(
+                    {"content": "研发"},
+                    {"content": "费用"},
+                    {"content": "为100万[1]。"},
+                ),
+            )
+        )
+    )
+    tokens = asyncio.run(_collect(gen.generate_stream([Message(role="user", content="q")])))
+    assert tokens == ["研发", "费用", "为100万[1]。"]
+    assert "".join(tokens) == "研发费用为100万[1]。"
+
+
+async def _collect(agen):  # type: ignore[no-untyped-def]
+    """收集 async generator 的所有 yield。"""
+    out = []
+    async for t in agen:
+        out.append(t)
+    return out
+
+
+def test_litellm_generate_stream_skips_reasoning_content() -> None:
+    """Phase 2c：reasoning_content 丢弃不推（用户决策核心守护）。
+
+    GLM-5.2 流式 chunk 可能同时含 reasoning_content（推理过程）和 content（正文）。
+    generate_stream 只 yield content，reasoning_content 不出现在输出。
+    变异验证：若 generate_stream 改成也 yield reasoning_content → 此测试变红。
+    """
+    import asyncio
+
+    gen = LiteLLMGenerator("http://x", "sk-test")
+    gen._aclient = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                content=_sse_lines(
+                    {"reasoning_content": "我先思考一下这个问题"},  # 纯推理，无 content
+                    {"content": "答案是"},  # 正文
+                    {"reasoning_content": "验证一下", "content": "100万[1]。"},  # 推理+正文
+                ),
+            )
+        )
+    )
+    tokens = asyncio.run(_collect(gen.generate_stream([Message(role="user", content="q")])))
+    # 只有正文 content 被 yield，reasoning_content 全部丢弃
+    assert tokens == ["答案是", "100万[1]。"]
+    # reasoning 内容绝不出现
+    joined = "".join(tokens)
+    assert "思考" not in joined
+    assert "验证" not in joined
+
+
+def test_litellm_generate_stream_empty_delta_skipped() -> None:
+    """Phase 2c：首 chunk delta 无 content（只有 role）→ 跳过不 yield None/空串。
+
+    OpenAI 流式首个 chunk 通常是 {delta: {role: "assistant"}} 无 content。
+    """
+    import asyncio
+
+    gen = LiteLLMGenerator("http://x", "sk-test")
+    gen._aclient = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                content=_sse_lines(
+                    {"role": "assistant"},  # 首 chunk 无 content
+                    {"content": "正文"},
+                ),
+            )
+        )
+    )
+    tokens = asyncio.run(_collect(gen.generate_stream([Message(role="user", content="q")])))
+    assert tokens == ["正文"]  # 首 chunk 不 yield
+
+
+def test_litellm_generate_stream_payload_has_stream_true() -> None:
+    """Phase 2c：流式请求 payload 含 stream=True（验请求侧，非响应侧）。"""
+    import asyncio
+    import json
+
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(200, content=_sse_lines({"content": "x"}))
+
+    gen = LiteLLMGenerator("http://litellm:4000", "sk-test")
+    gen._aclient = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    asyncio.run(_collect(gen.generate_stream([Message(role="user", content="q")])))
+    assert captured["payload"]["stream"] is True
+
+
+def test_litellm_generate_stream_malformed_chunk_raises() -> None:
+    """Phase 2c：畸形 chunk（缺 choices）→ GeneratorError 而非 KeyError 冒泡（对齐 F2）。"""
+    import asyncio
+    import json
+
+    from gen.client import GeneratorError
+
+    gen = LiteLLMGenerator("http://x", "sk-test")
+    bad_sse = ("data: " + json.dumps({"error": "oops"}) + "\ndata: [DONE]\n").encode("utf-8")
+    gen._aclient = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, content=bad_sse))
+    )
+    with pytest.raises(GeneratorError, match="delta"):
+        asyncio.run(_collect(gen.generate_stream([Message(role="user", content="q")])))
+
+
+def test_litellm_generate_stream_http_error_raises() -> None:
+    """Phase 2c：HTTP 5xx → raise_for_status 冒泡（上层降级为 error 事件）。"""
+    import asyncio
+
+    gen = LiteLLMGenerator("http://x", "sk-test")
+    gen._aclient = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(500, json={}))
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(_collect(gen.generate_stream([Message(role="user", content="q")])))
+
+
+def test_litellm_generate_stream_connection_error_wrapped() -> None:
+    """Phase 2c：连接级失败（httpx.ReadError/ConnectError）→ GeneratorError（审视复审补）。
+
+    mid-stream 断连或连接被拒——这些是 httpx.HTTPError 子类，应包成 GeneratorError
+    （上层 _stream_chat catch 降级为 error 事件），而非裸 httpx 异常冒泡。
+    """
+    import asyncio
+
+    from gen.client import GeneratorError
+
+    gen = LiteLLMGenerator("http://x", "sk-test")
+
+    def raising_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("模拟连接被拒")
+
+    gen._aclient = httpx.AsyncClient(transport=httpx.MockTransport(raising_handler))
+    with pytest.raises(GeneratorError, match="流式生成连接失败"):
+        asyncio.run(_collect(gen.generate_stream([Message(role="user", content="q")])))
+
+
+def test_fake_generator_stream_yields_tokens() -> None:
+    """Phase 2c：FakeGenerator.generate_stream 按句号切 token，累积拼回完整答案。"""
+    import asyncio
+
+    hits = [_hit("c1", 0.9, "研发费用为100万"), _hit("c2", 0.8, "营收增长")]
+    msgs = build_prompt("q", hits)
+    gen = FakeGenerator()
+    tokens = asyncio.run(_collect(gen.generate_stream(msgs)))
+    # 每个 token 以句末标点结尾，拼回 = generate 的完整输出
+    full = "".join(tokens)
+    assert full == gen.generate(msgs)
+    assert len(tokens) >= 2  # 至少两句（两个 hit 各一句）

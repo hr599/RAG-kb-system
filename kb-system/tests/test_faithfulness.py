@@ -102,6 +102,10 @@ def test_run_faithfulness_with_mock_ragas(monkeypatch) -> None:
 
     Mock faithfulness_metric / answer_relevancy_metric，验证数据流：
     chat_results → to_ragas_samples → RAGAS evaluate → 阈值判定。
+
+    整体审视 R5：fake_evaluate 加 samples 断言——防 to_ragas_samples 被改成 return []
+    时 run_faithfulness 仍调 fake_evaluate([],...) 返回固定分数导致测试假绿（数据转换
+    bug 抓不住）。断言验 samples 真从 chat_results 转换流过来且格式正确。
     """
     import eval.faithfulness as fh_mod
 
@@ -109,6 +113,12 @@ def test_run_faithfulness_with_mock_ragas(monkeypatch) -> None:
 
     # Mock RAGAS evaluate 返回固定分数
     def fake_evaluate(samples, metrics, llm_wrapper=None):  # type: ignore[no-untyped-def]
+        # R5：验 samples 真从 to_ragas_samples 流过来（非空、字段正确）
+        # 防 to_ragas_samples 被改成 return [] → 假绿（数据转换 bug 抓不住）
+        assert len(samples) == 1, f"期望 1 条 sample，实际 {len(samples)}"
+        assert samples[0]["user_input"] == "q"
+        assert samples[0]["response"] == "a[1]。"
+        assert samples[0]["retrieved_contexts"] == ["a"]
         return {
             "faithfulness": 0.90,
             "answer_relevancy": 0.75,  # 低于 0.80 门禁 → relevancy FAIL

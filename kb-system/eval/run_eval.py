@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -117,6 +118,22 @@ def compute_metrics(
     }
 
 
+def _is_finite_metric(value: object) -> bool:
+    """值是否为合法的数值指标（整体审视 R4）。
+
+    接受有限 int/float；拒绝 str/None/bool/NaN/inf/-inf——这些视为 N/A（无数据）。
+    bool 虽是 int 子类但非合法指标值，显式排除。inf/-inf 虽是有限性之外的合法 float，
+    但绝非合法指标值（指标域 [0,1]），用 math.isfinite 一并挡掉（审视复审：原仅 isnan
+    会漏 inf 被当合法通过，与函数名 finite 名实不符）。防 future RAGAS/CI 聚合注入脏值
+    时 value >= threshold 抛 TypeError 或 inf 误判达标。
+    """
+    if isinstance(value, bool):
+        return False
+    if not isinstance(value, int | float):
+        return False
+    return math.isfinite(value)
+
+
 def evaluate_gates(metrics: dict[str, float]) -> dict[str, object]:
     """对比指标与门禁阈值（GATES），返回逐项 pass/fail + overall。
 
@@ -131,6 +148,10 @@ def evaluate_gates(metrics: dict[str, float]) -> dict[str, object]:
 
     审视第三轮：全 N/A 兜底——若 metrics 所有键都缺失（空 dict / run_eval 异常返回），
     不能默认 overall_passed=True（空 metrics 误过门禁）。至少评估过一项才允许 pass。
+
+    整体审视 R4：非数值守卫——键存在但值非有限 float（字符串/None/NaN/bool）视为 N/A，
+    与缺键同语义。防 future RAGAS 集成或 CI 多源聚合注入脏值时 TypeError 崩溃。生产路径
+    compute_metrics 用 round() 保证有限 float，此守卫是防御性兜底。
     """
     result: dict[str, object] = {"overall_passed": True}
     n_evaluated = 0  # 实际比对过的键数（排除 N/A）
@@ -141,6 +162,11 @@ def evaluate_gates(metrics: dict[str, float]) -> dict[str, object]:
             result[f"{key}_passed"] = None
             continue
         value = metrics[key]
+        # R4：非有限数值（str/None/NaN/bool）→ N/A（bool 是 int 子类但非合法指标值，排除）
+        if not _is_finite_metric(value):
+            result[key] = "N/A"
+            result[f"{key}_passed"] = None
+            continue
         passed = value >= threshold
         result[key] = value
         result[f"{key}_passed"] = passed
@@ -153,9 +179,7 @@ def evaluate_gates(metrics: dict[str, float]) -> dict[str, object]:
     return result
 
 
-def extract_trap_refused_flags(
-    golden: list[dict], per_query_refused: list[bool]
-) -> list[bool]:
+def extract_trap_refused_flags(golden: list[dict], per_query_refused: list[bool]) -> list[bool]:
     """从 golden 的拒答陷阱集（type=refusal-trap 或 expected_denied）提取 refused 标志。
 
     审视复审 nit：原逻辑内联在 run_eval 里，测试复制了一份同构代码无法防字段名拼错。

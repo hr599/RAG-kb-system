@@ -17,6 +17,7 @@ coarse_scope 无 dept；B2 由第 3 层兜底。生成/grep/HyDE/rewrite 留后�
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from uuid import UUID
 
@@ -104,45 +105,70 @@ def retrieve(
     cfg = cfg or RetrieveConfig()
     scope = coarse_scope(user)
 
-    q_dense = embedder.embed([query])[0].dense
+    # Phase 2d：三路检索并行（embed/bm25/grep 独立，dense 依赖 embed 输出 q_dense）。
+    # 设计 §5.7 本要求并行，原顺序调用是技术债（progress §5.12）。用 ThreadPoolExecutor
+    # 把同步 IO 调用并发：关键路径从 t_embed+t_bm25+t_dense+t_grep 压缩到
+    # max(t_embed+t_dense, t_bm25, t_grep)。retrieve 签名不变（仍同步返回 RetrieveResult）。
+    # 并行波次内零 session 共享（embed/bm25/grep/dense 打 TEI/ES/Milvus，不碰 PG）；
+    # session 仅在 RRF 后的串行尾部用（checker.check / _load_chunk_meta），线程安全。
+    # ThreadPoolExecutor 模块级 import（便于测试 monkeypatch 验并行路径，审视 I2）。
 
-    # 第 1 层（tenant/classification）：两引擎都带；第 2 层（acl_groups）：仅 ES 快路径。
-    es_raw = fulltext_store.search_bm25(
-        query,
-        tenant_id=scope.tenant_id,
-        max_classification=scope.max_classification,
-        acl_groups=user.groups,
-        size=cfg.candidate_size,
-    )
-    vec_raw = vector_store.search_dense(
-        q_dense,
-        tenant_id=scope.tenant_id,
-        max_classification=scope.max_classification,
-        limit=cfg.candidate_size,
-    )
-    es_hits = [Hit(c, d, s) for c, d, s in es_raw]
-    vec_hits = [Hit(c, d, s) for c, d, s in vec_raw]
-
-    # Phase 2b：grep 确定性路由（第三路召回，设计 §5.3 触发策略①）
-    # use_grep=auto 时，grep_router 识别编号/引号串/代码标识符 → search_phrase 精确匹配。
-    # grep_hits 与 bm25/dense 并列进 RRF 融合（fusion.py 已支持任意引擎数）。
-    # ACL 天然继承：search_phrase 复用同款 filter（tenant/classification/acl_groups 第 2 层），
-    # 融合后统一过第 3 层 authz.check 兜底（grep 不绕过三层 ACL）。
-    rankings: dict[str, list[Hit]] = {"bm25": es_hits, "dense": vec_hits}
+    # 先算 grep 路由（纯函数，微秒级，无 IO）——决定要不要加第三路
+    grep_phrase: str | None = None
     if cfg.use_grep == "auto" or cfg.use_grep == "on":
         from retrieval.grep_router import extract_phrase, should_grep
 
         if cfg.use_grep == "on" or should_grep(query):
-            phrase = extract_phrase(query) if cfg.use_grep == "auto" else query
-            if phrase:
-                grep_raw = fulltext_store.search_phrase(
-                    phrase,
-                    tenant_id=scope.tenant_id,
-                    max_classification=scope.max_classification,
-                    acl_groups=user.groups,
-                    size=cfg.candidate_size,
-                )
-                rankings["grep"] = [Hit(c, d, s) for c, d, s in grep_raw]
+            grep_phrase = extract_phrase(query) if cfg.use_grep == "auto" else query
+            if not grep_phrase:
+                grep_phrase = None
+
+    def _bm25() -> list[Hit]:
+        raw = fulltext_store.search_bm25(
+            query,
+            tenant_id=scope.tenant_id,
+            max_classification=scope.max_classification,
+            acl_groups=user.groups,
+            size=cfg.candidate_size,
+        )
+        return [Hit(c, d, s) for c, d, s in raw]
+
+    def _grep() -> list[Hit]:
+        assert grep_phrase is not None
+        raw = fulltext_store.search_phrase(
+            grep_phrase,
+            tenant_id=scope.tenant_id,
+            max_classification=scope.max_classification,
+            acl_groups=user.groups,
+            size=cfg.candidate_size,
+        )
+        return [Hit(c, d, s) for c, d, s in raw]
+
+    def _dense(dense_vec: list[float]) -> list[Hit]:
+        raw = vector_store.search_dense(
+            dense_vec,
+            tenant_id=scope.tenant_id,
+            max_classification=scope.max_classification,
+            limit=cfg.candidate_size,
+        )
+        return [Hit(c, d, s) for c, d, s in raw]
+
+    rankings: dict[str, list[Hit]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        # Wave 1：embed / bm25 / grep 并行（三者无数据依赖）
+        fut_embed = pool.submit(embedder.embed, [query])
+        fut_bm25 = pool.submit(_bm25)
+        fut_grep = pool.submit(_grep) if grep_phrase else None
+
+        # embed 完成后立即提交 dense（不等 bm25/grep，让 dense 与它们尾部重叠）
+        q_dense = fut_embed.result()[0].dense
+        fut_dense = pool.submit(_dense, q_dense)
+
+        # 收齐（result() 在异常时抛出，保持 fail-fast；顺序不影响结果，只填 dict）
+        rankings["bm25"] = fut_bm25.result()
+        rankings["dense"] = fut_dense.result()
+        if fut_grep is not None:
+            rankings["grep"] = fut_grep.result()
 
     fused = rrf_fuse(rankings, k=cfg.rrf_k)
 

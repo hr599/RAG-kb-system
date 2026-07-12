@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
-| 更新日期 | 2026-07-11 |
-| 当前阶段 | **M4 Phase 2b grep + eval 门禁代码侧就位**（§5.16）：Phase 2a 生成溯源闭环（§5.14/§5.15）后，Phase 2b 调研确认 grep + eval 并行（SSE/查询理解延后）。grep 确定性路由（ES match_phrase auto 模式，第三路召回进 RRF，三层 ACL 继承）+ eval 门禁代码侧（metrics 扩展拒答率/覆盖率 + RAGAS faithfulness 适配层 + --gate 门禁接入）。自审**五轮循环收敛**（B1 假绿/B2 门禁死代码 → N/A 误报 → 空兜底 → k 漂移假绿 → N/A 语义对齐 → 收敛）。457 passed。下一站：SSE 流式 / 查询理解 / p95 / 真跑标注 300 golden |
+| 更新日期 | 2026-07-12 |
+| 当前阶段 | **M4 Phase 2d p95 压测 + 双引擎并行**（§5.19）：Phase 2c SSE 流式（§5.18）后，趁全栈在跑做 p95 硬指标。①轻量压测脚本 `eval/load_test.py`（httpx+asyncio+statistics，零新依赖）出串行 baseline；②core.py 三路检索（embed/bm25/grep/dense）从顺序改 ThreadPoolExecutor 并行（设计 §5.7 本要求，原是技术债），retrieve 签名不变；③A/B 真跑对比。**单请求 p95 794→626ms（-21%）**，并发 10+ 提升收窄（TEI embed+rerank 是瓶颈，非检索）。自审**三轮循环收敛**（I1 percentile 线性插值+max 兜底 → I2 并行路径 monkeypatch 验证 → Y1 docstring 纠正 → 收敛）。499 passed。下一站：查询理解 / 真跑标注 300 golden / TEI 并发优化 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -82,7 +82,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🟢 **双写达成 / 对账单次零差** | ✅ 全量 chunking（319k）+ dedup（20,265 dup）+ 全量 embedding 双写 Milvus/ES + 对账 **PG=Milvus=ES=260,972 一致**（§5.10）。⚠ 「连续 3 天零差异」需 job 化定时跑（单次已过）；p95<300ms 属 M4 混合检索基准（本轮仅冒烟：dense 单查 338ms 冷、BM25 命中相关）。见 §5.10 |
-| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **Phase 2b grep + eval 门禁代码侧** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat 闭环（§5.14）；**Phase 2b grep 确定性路由**（ES match_phrase auto 模式第三路召回，§5.16）+ **eval 门禁代码侧**（RAGAS 适配层 + 拒答率/覆盖率指标 + --gate 门禁）。自审五轮循环收敛（B1 假绿 / B2 门禁死代码 / I1-I5 / N/A 语义 / 空兜底 / k 漂移假绿 / N/A 对齐）。457 passed。SSE 流式/查询理解/300 golden 真跑标注/p95 属后续 Phase |
+| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **Phase 2d p95 压测 + 双引擎并行** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat（§5.14）；Phase 2b grep 路由 + eval 门禁（§5.16）；整体审视补强（§5.17）；Phase 2c SSE 流式 /chat/stream（§5.18）；**Phase 2d p95 压测 + 三路检索并行**（单请求 p95 794→626ms -21%，TEI 是瓶颈，§5.19）。自审五轮+三轮+两轮+三轮循环收敛。499 passed。查询理解/300 golden/TEI 并发优化属后续 |
 | M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | ⬜ 未开始 | |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
 | M7 影子达标 | W13 | 私有栈 ≥ 云基线 90% | ⬜ 未开始 | 课题可简化 |
@@ -631,6 +631,223 @@ Phase 2b 五条候选轨道（SSE 流式 / agentic grep / 查询理解 / 300 gol
 
 ---
 
+## §5.17 M4 Phase 2b 整体审视 + 补强（2026-07-12）
+
+Phase 2b 五轮自审收敛后，对全检索/生成/eval 三区做一次**整体专业审视**——不是复述 §5.16 局部自审，而是用怀疑视角实读代码找自审之外的盲点。方法：三路并行独立 Explore 子 agent（隔离上下文，从零读码）深审 ①检索主链路+ACL 安全 ②生成层+端点 ③eval 门禁+测试有效性，主 agent 亲自核验 5 个最严重论断（读 authz/core.py、index/core.py、eval/run_eval.py 源码 + grep 调用链 + Python 行为实跑）。
+
+**结论**：工程质量扎实，历轮自审修复（F1-F5/B1-B2）逐条核验真实到位、无假绿残留。但发现自审之外的盲点：1 个 blocking（假绿）+ 6 个 important。用户决策**先修 E1 + R3/R4/R5**（4 项新盲点），R1/R2/R6 登记 M5 前置。
+
+### 审视发现总表
+
+| # | 严重度 | 位置 | 问题 | 处置 |
+|---|---|---|---|---|
+| **E1** | 🔴 | eval/run_eval.py main() | **main() 退出码零测试**：evaluate_gates/compute_metrics 纯函数已测，但 main() 本身无任何测试。删掉 `--gate` 强制 `--k 10` 守卫 / 把 `return 2` 改 `return 0`，所有现有测试仍绿——门禁 exit code（CI 挂 PR 唯一信号）无守护。progress 五轮修的 k 漂移/N/A 兜底，执行入口本身是假绿盲区 | ✅ **已修**：补 4 个 main() 退出码测试（monkeypatch 替换 run_eval 绕过外部服务）：test_main_gate_fails_exits_2 / pass_exits_0 / k_not_10_exits_2 / no_gate_exits_0。变异验证：删 k 守卫 → k_not_10 测试变红（实测 assert 0==2 失败） |
+| **R3** | 🟡 | retrieval/core.py:209 + gen/prompt.py | **共享 parent 文本重复膨胀**：attach_parents 把同一 parent_text 拼进每个共享该 parent 的 child；section 下多 child 命中时 build_prompt 全展开 → 同一 parent 在 prompt 重复 N 次 → token 浪费 + 可能撞生成层长度上限 | ✅ **已修**：build_prompt 加 `seen_parents` set 去重（同内容 parent 只在首个编号最小/score 最高的 child 展开）。编号锚定不变（仍锚 child）、不丢内容（child 正文全保留）。verify 独立重建编号映射不受影响 |
+| **R4** | 🟡 | eval/run_eval.py:144 | **evaluate_gates 对非数值值崩溃**：`value >= threshold` 对 str/None 抛 TypeError、对 NaN 返 False（误判 fail）、对 inf 返 True（误判 pass）。生产路径 compute_metrics 用 round 保证 float，但 future RAGAS/CI 聚合可能注入脏值 | ✅ **已修**：加 `_is_finite_metric` 守卫（bool 排除 → isinstance int\|float → math.isfinite），非有限数值统一 N/A。补 3 测试（str/None/inf 各一） |
+| **R5** | 🟡 | tests/test_faithfulness.py fake_evaluate | **数据转换假绿**：fake_evaluate 忽略 samples 不校验，to_ragas_samples 改 return [] 时 run_faithfulness 仍调 fake_evaluate([],...) 返固定分数 → 测试全绿（转换 bug 抓不住） | ✅ **已修**：fake_evaluate 加 `assert len(samples)==1 and samples[0]["user_input"]=="q"`。变异验证：to_ragas_samples return [] → 测试变红（"期望 1 条 sample，实际 0"） |
+| R1 | 🟡 | index/core.py:116,208 vs authz/core.py:88 | **双真值源**：ES 第 2 层读 Document.acl_groups 列，PG 第 3 层读 doc_acl 表。设计意图（doc_acl 权威、acl_groups 派生缓存），但 refresh_acl_one 假设调用方已同步 acl_groups，M5 撤销传播若只改 doc_acl 表不同步列则 ES 第 2 层用过期组 | ⏸ **登记 M5 前置**（§7）：M5 实现撤销传播时 refresh_acl_one 从 doc_acl 实时派生或加运行时一致性校验 |
+| R2 | 🟡 | authz/core.py:77 | **缓存无淘汰**：AclChecker 缓存 key=(doc_id,acl_version)，bump 新增 key、旧 key 永不回收。安全侧 OK（红线2 满足），但进程级单例长生命周期内存无限增长 | ⏸ **登记 M5 前置**（§7）：生产化前加 LRU/TTL |
+| R6 | 🟡 | authz/core.py:63 | **load_user clearance 生产降级**：未知用户 clearance=0（静默）。生产部署后所有真实用户 clearance=0，若管理员误把高密级文档 classification 设 0 当公开，撞红线① | ⏸ **登记 M5 前置**（§7）：APP_ENV!=dev 时走 TEST_USERS 回退应告警/抛异常 |
+
+### 确认扎实（无需动，列此备查）
+
+- **prompt 注入防御**（gen/prompt.py）：query/hit 文本全 `_escape` 转义 + `<document>` 标签隔离 + 编号锚定单一排序源（F3 真到位）
+- **密钥零落盘**（gen/client.py + deploy/）：gen 层只用内部虚拟 key，真实 ZHIPU_API_KEY 仅宿主环境变量，日志只记异常类名
+- **畸形 API 响应降级**（F2）：choices 空缺键 → GeneratorError → 拒答（非 500）
+- **rerank 分批+批偏移+排序**（C6）：全仓测试质量最高（mock 故意升序打分逼出 sort 价值 + handler 守卫 batch 边界 + URL 路径校验）
+- **grep 连字符编号**（C5）：双重守护（纯函数 + spy 真验 search_phrase 被调）
+- **RRF 数学 / nDCG 去重 / N/A 语义对称 / B2 越权隔离 truncated_by_acl 拆双标志**：核验正确
+
+### 自审三轮循环（§2.2 协议实证）
+
+修 E1/R3/R4/R5 后派独立 Explore 子 agent 循环审视：
+
+| 轮 | 发现 | 处置 |
+|---|---|---|
+| **第 1 轮** | 2 important：①`_is_finite_metric` 用 `not math.isnan` 只挡 NaN 漏 inf（函数名 finite 名实不符）②R4 测试注释机理描述 | 修：改 `math.isfinite` + 补 inf 测试 + 改注释 |
+| **第 2 轮** | **发现第 1 轮注释修正把机理讲反了**：声称"str 与 float 比较返回 False"，但 Python 3 实跑 `'nan'>=0.90` 抛 TypeError（主 agent 轻信第 1 轮子 agent 错误论断）。这是 §3.4 防橡皮图章的典型案例——子 agent 结论有异议须亲自核验 | 纠正：注释改回"str/None 抛 TypeError、NaN 返 False、inf 返 True，守卫统一拦截"（主 agent 亲自实跑验证四条机理） |
+| **第 3 轮** | 子 agent 在双解释器（Python 3.11.14 + 3.12.2）实跑验证四条机理陈述全为真，注释与代码一致，无新错误 | **循环收敛** |
+
+**教训**：若第 1 轮"修完就停"，错误的机理注释（str 返回 False）留在代码里误导维护者；若第 2 轮"修完就停"不再审，无法确认纠正是否准确。三轮循环才真收敛——印证 §2.2"修完再审一轮"必须**循环执行到无 important**。且第 2 轮的纠正来自"主 agent 亲自实跑核验 Python 行为"（非轻信子 agent），印证 §3.4"对子 agent 结论有异议需亲自验证、不能直接无视"。
+
+### 最终验证
+
+ruff check 全过；改过文件 ruff format 全过；**`python -m pytest` = 467 passed**（基线 457 + 本轮新增 10：E1 main 退出码 4 + R3 parent 去重 3 + R4 非数值守卫 3 含 inf）。
+
+**未做（边界）**：R1/R2/R6（M5 前置，登记 §7）；不改检索主链路/三层 ACL/RRF/rerank（审视确认正确）；faithfulness 门禁接线 / grep_smoke 标注 / CI nightly（§5.16 已明确分期，代码侧就位）。
+
+**下一步**：M4 Phase 2b 整体审视补强完成（经三轮循环收敛）——可做 SSE 流式 / 查询理解 / p95 压测 / 真跑标注 300 golden。
+
+---
+
+## §5.18 M4 Phase 2c：SSE 流式 /chat/stream（2026-07-12）
+
+Phase 2b 整体审视补强（§5.17）后，对 M4 后续四条轨道（SSE 流式 / 查询理解 / p95 / 300 golden）做选型调研（独立 Explore agent 摸清代码现场 + 依赖 + 阻塞关系）。结论：**SSE 优先**——独立性最高（不阻塞任何其他轨）、解锁最多（流式 p95 依赖它）、改动文件最少（client.py + main.py）、设计意图已在 docstring 写明。查询理解 rewrite 被会话管理阻塞（单轮无场景）、HyDE 价值验收依赖语义型 golden；p95 要连真实栈；golden 300 长周期。用户决策 **SSE + 只推正文 content（reasoning 丢弃）+ verify 留 done 后整段**。
+
+### 设计决策（基于调研 + 代码现场）
+
+| 决策点 | 选择 | 理由 |
+|---|---|---|
+| 端点 | 新增 `POST /chat/stream` | 保留 /chat 非流式契约（23 个测试 + 前端兼容不破坏） |
+| 流式 API | `httpx.AsyncClient.stream` | 原生异步不阻塞事件循环；retrieve 段仍 run_in_threadpool（同步 pymilvus/es） |
+| SSE 框架 | starlette `StreamingResponse` | 免装 sse-starlette（FastAPI 传递依赖），media_type="text/event-stream" |
+| reasoning_content | 丢弃（不推前端） | 用户决策；GLM-5.2 推理 token 时序问题，只推正文 |
+| verify 时机 | done 事件后整段校验 | 复用现有 `verify_answer(raw_answer, hits)` 签名，零改 verify.py；流式逐句增量会因 token 未完句误判 |
+| 事件 schema | refused → token → done/error | 拒答早发（检索完即知）；token 增量推正文；done 带校验结果；error 中途失败 |
+
+### 事件 schema（SSE text/event-stream）
+
+```
+1. data: {"event":"refused","answer":"未找到..."}      # 仅检索 refused 时，提前结束
+2. data: {"event":"token","content":"研发"}              # 正文 content 增量（0..N 次）
+3. data: {"event":"done","citations":[...],"chunks":[...],"n_degraded":0}  # 流结束带校验
+   （或）data: {"event":"error","reason":"generation_unavailable"}  # 生成中途失败
+```
+
+### 新增代码
+
+- **gen/client.py**：
+  - `Generator` Protocol 扩展 `generate_stream`（async generator，yield str token）
+  - `LiteLLMGenerator` 加 `_ac()`（async client 懒加载，与同步 `_c()` 平行）+ `generate_stream`：`httpx.AsyncClient.stream` POST `stream=True` → 解析每行 `data: {json}` → 取 `choices[0].delta.content`（**丢弃 reasoning_content**）→ content 为 None 跳过 → `[DONE]` 结束。畸形 chunk → GeneratorError（对齐 F2）；HTTPStatusError 冒泡（上层降级）；HTTPError 包成 GeneratorError
+  - `FakeGenerator.generate_stream`：复用 generate 拿完整答案，按句号切 token yield（供离线端到端测试）
+- **retrieval/main.py**：
+  - 抽 `_retrieve_for_chat(req, session)`（/chat 与 /chat/stream 共享检索逻辑，不含异常处理）
+  - 加 `_sse(event, payload)` 辅助（格式化 `data: {json}\n\n`）
+  - `_stream_chat(req)` async generator：retrieve（线程池）→ refused? yield refused : generate_stream → yield token（累积）→ done 事件 verify_answer → yield done；异常 → error 事件（不泄漏 chunks）
+  - `POST /chat/stream`（StreamingResponse）
+- **测试**：test_gen_client.py +8（流式生成：content token / reasoning 丢弃变异验证 / 空 delta / payload stream=true / 畸形 chunk / HTTP error / 连接错误包装 / FakeGenerator）+ test_chat_stream.py 新文件 9（token+done 序列 / token content 字段 / refused 事件 / 生成 error / 检索 error / 编程 bug 冒泡 / SSE 格式 / done 降级 / partial-then-error）
+
+### 自审两轮循环（§2.2 协议）
+
+| 轮 | 发现 | 处置 |
+|---|---|---|
+| **第 1 轮** | 1 important：测试覆盖缺口——mid-stream 断连无测试 + done 降级路径弱断言（n_degraded>=0 恒真） | 补 3 测试：test_connection_error_wrapped（ConnectError→GeneratorError）/ test_done_event_degraded_claims（幻觉句→n_degraded>=1+passed=False）/ test_partial_then_error（部分 token+error 收尾）。变异验证：幻觉句改高重叠→n_degraded=0→测试红 |
+| **第 2 轮** | 子 agent 独立复核 3 测试全部有效（httpx 异常继承链核实 + Jaccard 重叠独立核算 + async generator yield-后-raise 语义验证），注入干净（raising=False 正确）、无副作用、无命名冲突 | **循环收敛** |
+
+### 确认扎实（子 agent 核验）
+
+- **三层 ACL 复用**：/chat/stream → _retrieve_for_chat → retrieve()，B2 兜底同源
+- **error/refused 不泄漏 chunks**：chunks 仅 done 事件发（retrieve+generate 都成功后），error/refused 只发 reason/answer
+- **prompt 注入面**：流式复用 build_prompt，_escape 对 query+hit 生效
+- **异常处理一致**：_stream_chat 的 _PROGRAMMING_BUG_EXC 冒泡 + 基础设施降级，与 _run_chat 对齐
+- **session 生命周期**：retrieve 完成后 close（generate/verify 不碰 PG），三条路径（正常/编程 bug/基础设施异常）都覆盖
+- **verify 语义一致**：流式 done 后整段 verify_answer 与非流式 _chat_core 同签名同逻辑
+
+### 最终验证
+
+ruff check 全过；改过文件 ruff format 全过；**`python -m pytest` = 484 passed**（基线 467 + Phase 2c 新增 17：gen_client 8 + chat_stream 9）。
+
+**未做（边界）**：
+- LiteLLMGenerator.generate_stream 未真跑（靠 mock SSE 行结构断言 + FakeGenerator 验链路）；真跑需本机 LiteLLM(chat-main) + 检索栈，验证 GLM-5.2 reasoning_content 实际时序、首 token 延迟
+- SSE 流式 p95 压测（依赖本栈，§5.16 已记录）
+- 不改 verify.py / retrieve.py / 三层 ACL（审视确认正确）
+- reasoning_content 推送（用户决策不推；架构已留扩展点，未来加 reasoning 事件即可）
+
+### generate_stream 真跑验证（2026-07-12，连本机 LiteLLM + 智谱 GLM-5.2）
+
+探针 `gen/_stream_probe.py` 真跑（连 LiteLLM 容器 → 智谱云 chat-main=GLM-5.2），验证代码里三个未经证实的假设：
+
+| 假设 | 真跑结果 | 判定 |
+|---|---|---|
+| reasoning 在 `delta.reasoning_content` 字段 | **确实存在**（454 chunk 里 384 个含 reasoning_content） | ✅ 字段名假设正确，丢弃逻辑有效 |
+| reasoning 与 content 时序 | **reasoning 先吐（2.32s），content 后吐（6.83s）**，差 4.50s | ✅ 印证用户决策"只推正文"的价值 |
+| generate_stream 只 yield 正文 content | **12 个 token 全是正文，零 reasoning 泄漏**（"分析请求"等推理全丢弃） | ✅ 实现真实有效 |
+
+**关键观察**：
+- reasoning 占 85% chunk（384/454）、content 仅占 15%（69/454）——丢弃 reasoning 大幅减少推给前端的事件量
+- GLM-5.2 是深度推理模型：`max_tokens=64` 时全花在 reasoning 上（`reasoning_tokens=59`）、正文为空——印证 M0 踩坑与代码 `if not content: raise GeneratorError` 防御的必要性
+- **LiteLLM 语义缓存生效**：同请求第二次首 token 0.67s（命中 Redis 缓存，reasoning 不重跑），首次 6.83s（reasoning 跑完才吐正文）。流式体验：缓存命中快、未命中需等 reasoning
+
+**未发现需改代码的问题**：generate_stream 的 SSE 解析（data: 前缀 / [DONE] / delta.content / reasoning 丢弃 / 畸形防御）全部经真跑确认正确。真跑产物：`gen/_stream_probe.py`（--raw 看原始字段 / 默认验丢弃 / --direct 直连对照）。
+
+**下一步**：M4 Phase 2c SSE 流式就位（经两轮循环收敛 + 真跑验证）——可做查询理解（HyDE）/ p95 压测 / 真跑标注 300 golden。
+
+---
+
+## §5.19 M4 Phase 2d：p95 压测 + 双引擎并行（2026-07-12）
+
+Phase 2c SSE 流式（§5.18）后，趁全栈在跑（8 服务 healthy）做 M4 硬指标 p95。分三步：**先出串行 baseline → 改并行 → 压测 A/B 对比**。两路并行调研（core.py 并行方案 + locust 接入方案）确认：ThreadPoolExecutor 方案改动最小（retrieve 签名不变、调用方零改动）；轻量自写压测优先（零新依赖），locust 留后续峰值轨。
+
+### 第一步：轻量压测脚本 + 串行 baseline
+
+**新增 `eval/load_test.py`**（~170 行，零新依赖 httpx+asyncio+statistics）：
+- `_load_queries`：复用 run_eval._load_golden 读 smoke（23 条）+ grep_smoke（5 条）共 28 条循环抽样
+- `_warmup`（5 请求丢弃延迟，触发 _components 懒初始化 + TEI 模型加载 + ACL 缓存）
+- `_ramp`（asyncio.Semaphore 限并发）+ `percentile`（线性插值法，numpy/Excel PERCENTILE 同款）
+- `main`：梯度 [1,5,10,20,50] 每档 100 req，算 p50/p95/p99/mean/**max** + fail_count
+- CLI：`python -m eval.load_test --base-url http://localhost:8000 --concurrency 1,5,10,20,50 --reqs 100`
+
+**串行 baseline**（改 core.py 前真跑，u_admin，smoke 易查询上界）：
+
+| 并发 | p50 | p95 | p99 | mean | fail |
+|---|---|---|---|---|---|
+| 1 | 590ms | **794ms** | 805ms | 606ms | 0 |
+| 5 | 902ms | **1084ms** | 1154ms | 912ms | 0 |
+| 10 | 1795ms | **2123ms** | 2233ms | 1771ms | 0 |
+| 20 | 3616ms | **5310ms** | 6248ms | 3808ms | 0 |
+| 50 | 8960ms | **10930ms** | 11592ms | 8092ms | 0 |
+
+关键发现：**单请求 p95=794ms**（DoD 1.5s 内但余量仅 400ms）；并发增长后延迟近线性恶化（10→20→50 约 2x 递增），**TEI（embed+rerank）是瓶颈**非检索。
+
+### 第二步：core.py 双引擎并行改造
+
+**方案 A（ThreadPoolExecutor，retrieve 内部并行，同步接口不变）**。数据依赖分析：`embed→dense` 是唯一依赖链；bm25/grep 与 embed 完全独立。改造 `retrieval/core.py` retrieve()（line 107-170）：
+- 先算 grep 路由（纯函数 should_grep/extract_phrase）
+- `ThreadPoolExecutor(max_workers=4)` 提交 {embed, bm25, grep?}
+- embed future `.result()` 取 q_dense 后提交 dense（两波设计，无死锁：max_workers=4 覆盖 embed+bm25+grep+dense）
+- join 全部组装 rankings dict
+- RRF/ACL/rerank 尾部**完全不变**（session 仅串行尾部用，线程安全）
+
+**pymilvus 并发**：真跑验证安全（50 并发 fail=0 无异常）。
+
+### 第三步：A/B 压测对比
+
+**并行版**（同样梯度，core.py 改后真跑）：
+
+| 并发 | 串行 p95 | 并行 p95 | 提升 | 串行 p50 | 并行 p50 |
+|---|---|---|---|---|---|
+| 1 | 794ms | **626ms** | **-21%** | 590ms | **475ms** |
+| 5 | 1084ms | 1004ms | -7% | 902ms | 864ms |
+| 10 | 2123ms | 2138ms | ≈0 | 1795ms | 1834ms |
+| 20 | 5310ms | 4754ms | -10% | 3616ms | 3400ms |
+| 50 | 10930ms | 11319ms | ≈0 | 8960ms | 8826ms |
+
+**分析**：单请求提升最明显（p95 -21%，三路并行压缩 ES+Milvus 串行等待）；并发 10+ 提升收窄（TEI 饱和，检索并行收益被 TEI 排队掩盖）。**单请求 p95 从 794ms 降到 626ms，DoD 1.5s 达标余量从 400ms 增到 870ms**。要改善并发 p95 须优化 TEI（批处理/缓存/更大显存），非检索。
+
+### 自审三轮循环收敛
+
+| 轮 | 发现 | 处置 |
+|---|---|---|
+| **第 1 轮** | 2 important：①percentile p99 抓不到单点尾部（1/100 异常在 max 才可见）②假绿测试（test_parallel_results 删并行仍绿） | I1：percentile 改线性插值 + _print_stats 加 max 输出 + 补 p95_captures_10pct_tail 测试；I2：新增 test_parallel_uses_thread_pool（monkeypatch 验 submit ≥3 次，删并行改串行变红）+ core.py import 提模块级 |
+| **第 2 轮** | 修复不彻底：percentile 函数 docstring 残留"线性插值 p99 能反映尾部"错误论断（与测试 docstring 矛盾）+ test 死代码 | Y1：函数 docstring 改正（百分位对尾部不敏感是数学本质，max 兜底）；N1：删 _TrackingPool/original_submit 未使用残留 |
+| **第 3 轮** | 子 agent 三项确认全通过（docstring 一致 + _PatchedExecutor 完整 + 无新问题） | **循环收敛** |
+
+**教训**：第 1 轮子 agent 声称"线性插值 p99 能抓 1% 尾部"是错的（主 agent 亲自实跑纠正：两种算法 p99 都是 0.11，这是百分位数学本质），但函数 docstring 没同步改，第 2 轮才发现矛盾。印证 §2.2 循环审视到收敛的必要性——修复本身可能留遗漏。
+
+### 确认扎实（子 agent 核验）
+
+- **三层 ACL 完整**：并行波次（embed/bm25/grep/dense）零 session 共享；第 1/2/3 层全保留（test_parallel_refused_when_acl_filters_all 验越权不泄漏）
+- **结果等价**：现有 10 个 test_retrieval_core + 7 个 test_retrieval_parallel 全绿，并行不改变结果
+- **RRF 对 dict 顺序不敏感**：rankings 填充顺序变了（并行谁先 result 谁先填），但 rrf_fuse 按 chunk_id 累加+sort，确定性
+- **两波设计无死锁**：max_workers=4 覆盖 embed+bm25+grep+dense，submit 不阻塞（result 才阻塞）
+- **fail 计入正确**：_run_one 超时/异常返 status=0 进 fail_count，"50 并发 fail=0"可信
+
+### 最终验证
+
+ruff check 全过；改过文件 ruff format 全过；**`python -m pytest` = 499 passed**（基线 484 + Phase 2d 新增 15：load_test 8 + retrieval_parallel 7）。
+
+**真跑环境清理**：.env 临时改 localhost 已恢复（容器服务名），.env.bak 已删，retrieval 服务已停。
+
+**未做（边界）**：
+- locust 接入（留后续峰值 2×10min 阶段，装 [eval] 组）
+- checker.check 批量 IN 查询优化（改早退语义，独立后续）
+- 300 golden 真实分布压测（长周期，当前 smoke 是易查询上界——baseline 标注"非 DoD 达标证据"）
+- TEI 并发优化（批处理/缓存/更大显存——并发场景 p95 瓶颈在 TEI 非检索）
+
+**下一步**：M4 Phase 2d p95 + 并行就位（经三轮循环收敛）——可做查询理解（HyDE）/ 真跑标注 300 golden / TEI 并发优化。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成
@@ -694,6 +911,9 @@ Phase 2b 五条候选轨道（SSE 流式 / agentic grep / 查询理解 / 300 gol
 | 8 | `sha256 UNIQUE` 约束与版本治理设计冲突 | 内容变=新文档，version 字段无法 bump | ✅ **schema 已对齐**（migration 0003：`logical_key`/`is_current` + 复合唯一 `UNIQUE(logical_key, version)` + 部分唯一索引；ORM + 设计文档 §3.3.1/§5.5 + v2 §4.4 同步改"多行版本+is_current 指针切换"模型；ingest_one 加 `logical_key` 兜底取 sha256，dedup 分支不动）。reingest 代码（logical_key 命中但 sha256 不同 → 新版本插入+指针切换）留私有化阶段（连接器提供真实业务键时）。M3 影响：对账 job count 过滤升级为 `is_current AND indexed`（老版本 chunk 不计入对账基数），此 row 不再是 M3 阻塞项 |
 | 9 | FastParser 字号启发式把页码（"N / 264"）误升成 `### 标题`，实测 ~40% cninfo 年报中招（每份 100–291 个），污染 chunking 依赖的 H1–H3 结构 | 命中 M2 标题层级 DoD ≥90% + M3 chunking 切分 | ✅ **已修（2026-07-10）**：`parse/parsers/fast.py` 源头丢弃页码 furniture（`_is_page_furniture`，兼容 `N/M`/`第N页`/`- 5 -`）+ clean 兜底规则 `remove_page_furniture`；3 份实测 291/225/128→0，残留裸页码 0；768 份 fast-path cninfo 已重解析（7 份 VLM 产出无此问题，保持）。回归测试 fast +9 / clean +3 |
 | 10 | `test_dedup.py::test_dedup_marks_near_duplicates` 全量套件里偶发失败、单跑必过（既有 flaky） | 测试可信度（非功能缺陷） | ✅ **已修（2026-07-10，见 §7.3 D4）**：根因是 dedup 保留者用 `sorted(uuid)`、uuid4 随机 → 谁被保留波动。保留者策略改为按 `chunk.seq` 最小（语义"保留首个"）+ chunk_id 兜底，确定性；新增 5 轮重跑护栏测试。全量套件连跑 5 次零抖动 |
+| 11 | **ACL 双真值源**（整体审视 R1，§5.17）：ES 第 2 层读 `Document.acl_groups` 列，PG 第 3 层读 `doc_acl` 表。设计意图是 doc_acl 权威 + acl_groups 派生缓存，但 `refresh_acl_one` 假设调用方已同步 acl_groups 列 | M5 撤销传播若只改 doc_acl 表不同步列 → ES 第 2 层用过期组过滤 | ⏸ **M5 前置**：M5 实现撤销传播时 `refresh_acl_one` 从 doc_acl 实时派生 acl_groups（而非信任 Document.acl_groups 列），或加运行时一致性校验。当前非阻塞（M5 未开始，refresh_acl_one 调用方 acl_seed 已同步） |
+| 12 | **AclChecker 缓存无淘汰**（整体审视 R2，§5.17）：`authz/core.py:77` 裸 dict，key=(doc_id,acl_version)，bump 新增 key 旧 key 永不回收，进程级单例长生命周期内存无限增长 | 内存泄漏（安全侧 OK：红线2 满足，新 version→新 key→重查） | ⏸ **M5 前置**：生产化前加 LRU/TTL（如 cachetools.LRUCache）。1000 份 + dev 期影响小 |
+| 13 | **load_user clearance 生产降级**（整体审视 R6，§5.17）：未知用户 clearance=0（静默），生产部署后所有真实用户 clearance=0 | 若管理员误把高密级文档 classification 设 0 当公开 → 撞红线① | ⏸ **M5 前置**：`APP_ENV!=dev` 时走 TEST_USERS 回退应告警/抛异常，而非静默 0 |
 
 ---
 
@@ -805,8 +1025,8 @@ Phase 2b 五条候选轨道（SSE 流式 / agentic grep / 查询理解 / 300 gol
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M4 检索 Phase 2b | `kb-system/` | 13 目录（+ grep_router/faithfulness/_build_golden），M0 基座 + M1 入库 + M2 四路解析 + clean + M3 chunk + index 双写 + **M4 检索核心 + Phase 2a 生成溯源 + Phase 2b grep 路由 + eval 门禁**（retrieval + authz + gen + eval，457 单测）；全量索引 260,972 对账一致；retrieve() 脊柱 + grep 第三路召回 + /chat 非流式闭环 + eval 门禁框架；自审五轮循环收敛；下一步 SSE/查询理解/真跑标注 |
+| 系统代码 | M4 检索 Phase 2d | `kb-system/` | 13 目录（+ grep_router/faithfulness/_build_golden/_stream_probe/load_test），M0 基座 + M1 入库 + M2 四路解析 + clean + M3 chunk + index 双写 + **M4 检索核心 + Phase 2a 生成溯源 + Phase 2b grep 路由 + eval 门禁 + 整体审视补强 + Phase 2c SSE 流式 + Phase 2d p95 压测+双引擎并行**（retrieval + authz + gen + eval，499 单测）；全量索引 260,972 对账一致；retrieve() 三路并行 + grep 第三路召回 + /chat 非流式 + /chat/stream 流式 + eval 门禁 + p95 压测；自审五轮+三轮+两轮+三轮循环收敛；下一步查询理解/真跑标注/TEI 优化 |
 
 ---
 
-*本文档随项目进展持续更新。下次更新节点：M4 Phase 2 续（SSE 流式 /chat：token/citation/done 事件 + GLM-5.2 reasoning token 时序真跑；查询理解 rewrite/HyDE；300 golden 真跑标注 + RAGAS 候选生成；grep match_phrase ik 分词真 ES 集成测试；p95 压测）。*
+*本文档随项目进展持续更新。下次更新节点：M4 Phase 2 续（查询理解 HyDE；300 golden 真跑标注 + RAGAS 候选生成；grep match_phrase ik 分词真 ES 集成测试；TEI 并发优化；locust 峰值 2×10min 压测）或 M5 安全验收（R1 双真值源统一 / R2 缓存 LRU / R6 clearance 生产告警，§7 #11-13）。*

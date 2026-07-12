@@ -303,3 +303,173 @@ def test_extract_trap_refused_flags_raises_on_length_mismatch() -> None:
 
     with pytest.raises(ValueError, match="长度不一致"):
         extract_trap_refused_flags(golden, per_query_refused)
+
+
+# ── 整体审视 E1：main() 退出码路径测试（防假绿，CI 信号源最后一公里）──
+# 问题：evaluate_gates/compute_metrics 纯函数已测，但 main() 本身零测试。删掉 main 里
+# 的 --k 10 强制守卫 / 把 return 2 改 return 0（门禁失败不阻断），所有现有测试仍绿——
+# 门禁 exit code 是 CI 挂 PR 的唯一信号，必须测。用 monkeypatch 替换 run_eval 函数绕过
+# 外部服务（Milvus/ES/TEI），直接断言 main(argv) 返回值。
+
+
+def _write_golden(tmp_path) -> Path:  # type: ignore[no-untyped-def]
+    """写一条最小 golden jsonl 到 tmp_path（main 需要可读文件）。"""
+    p = tmp_path / "g.jsonl"
+    p.write_text(
+        '{"qid":"q1","query":"x","gold_doc_ids":["dA"],"gold_chunk_ids":["c1"]}\n',
+        encoding="utf-8",
+    )
+    return p
+
+
+def test_main_gate_fails_exits_2(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """E1：指标低于门禁阈值 → main 返回 2（CI 据此阻断 PR）。
+
+    防"把 return 2 改成 return 0"的假绿：若门禁失败不阻断，此测试变红。
+    """
+    import eval.run_eval as run_eval_mod
+
+    golden_path = _write_golden(tmp_path)
+    # run_eval 故意返回低分（recall 0.5 < 0.90 门禁）→ 门禁失败
+    monkeypatch.setattr(
+        run_eval_mod,
+        "run_eval",
+        lambda golden, k=10: {"recall@10_chunk": 0.5, "mrr_chunk": 0.5, "n": 1},
+    )
+    rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10", "--gate"])
+    assert rc == 2
+
+
+def test_main_gate_pass_exits_0(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """E1：指标全达标 → main 返回 0（门禁通过）。
+
+    防"门禁判定逻辑被破坏后无感"：达标应返回 0，删 evaluate_gates 调用或破坏 overall_passed
+    语义会让此测试变红。
+    """
+    import eval.run_eval as run_eval_mod
+
+    golden_path = _write_golden(tmp_path)
+    monkeypatch.setattr(
+        run_eval_mod,
+        "run_eval",
+        lambda golden, k=10: {
+            "recall@10_chunk": 0.95,
+            "mrr_chunk": 0.85,
+            "ndcg@10_chunk": 0.85,
+            "n": 1,
+        },
+    )
+    rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10", "--gate"])
+    assert rc == 0
+
+
+def test_main_gate_k_not_10_exits_2(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """E1：--gate 配 --k 非 10 → main 返回 2（k 漂移守卫，防键名漂移假绿）。
+
+    GATES 锁 recall@10_chunk，--k 5 会产 recall@5_chunk → 键漂移 → 全 N/A 被跳过。
+    main 在 --gate 时强制 --k 10。此测试锁定 k 守卫存在——删了这 6 行守卫，
+    k=5 --gate 会进入 run_eval 产 recall@5_chunk，随后 evaluate_gates 因键名漂移全 N/A，
+    n_evaluated=0 → overall=False → 仍 return 2，但路径不同（空兜底而非 k 守卫）。
+    为区分：此测试让 mock run_eval 仍产 @10 键（不随 k 变），验证是 k 守卫本身拦下，
+    而非靠 run_eval 产漂移键间接触发空兜底。
+    """
+    import eval.run_eval as run_eval_mod
+
+    golden_path = _write_golden(tmp_path)
+    # mock 不随 k 变键名 → 若 k 守卫被删，evaluate_gates 会看到 @10 键且全达标 → overall=True
+    # → return 0（而非 2）→ 此测试变红。故此测试能区分"k 守卫拦截"vs"靠空兜底间接触发"。
+    monkeypatch.setattr(
+        run_eval_mod,
+        "run_eval",
+        lambda golden, k=10: {"recall@10_chunk": 0.95, "mrr_chunk": 0.85, "n": 1},
+    )
+    rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "5", "--gate"])
+    assert rc == 2
+
+
+def test_main_no_gate_exits_0(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """E1：不带 --gate → 只报指标不做门禁判定，无论指标好坏都返回 0。
+
+    守护 --gate 是门禁的唯一触发点：无 --gate 时不应因指标低而 exit 2。
+    """
+    import eval.run_eval as run_eval_mod
+
+    golden_path = _write_golden(tmp_path)
+    monkeypatch.setattr(
+        run_eval_mod,
+        "run_eval",
+        lambda golden, k=10: {"recall@10_chunk": 0.0, "mrr_chunk": 0.0, "n": 1},
+    )
+    rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10"])
+    assert rc == 0
+
+
+# ── 整体审视 R4：evaluate_gates 对非数值值（脏数据）守卫 ──
+# 问题：value >= threshold 对 str/None 抛 TypeError（崩溃），对 NaN 返回 False（静默误判 fail），
+# 对 inf 返回 True（静默误判 pass）。生产路径 compute_metrics 用 round 保证有限 float，但未来
+# RAGAS 集成或 CI 聚合多源结果时可能注入脏值。修法：_is_finite_metric 守卫，非有限数值
+# （str/None/bool/NaN/inf/-inf）统一视为 N/A。机理经 Python 3 实跑验证（审视第 2 轮纠正）。
+
+
+def test_evaluate_gates_non_numeric_value_is_na() -> None:
+    """R4：键存在但值是脏数据（str/NaN）→ 视为 N/A，不崩溃也不误判。
+
+    场景：CI 聚合脚本拼了多个来源的 metrics dict，某来源误塞了字符串值。
+    机理（Python 3 实跑验证）：str/None 与 float 的 >= 比较抛 TypeError（崩溃）；
+    NaN 与 float 比较返回 False（会被当 fail-close 误判指标差）。守卫统一拦截为 N/A（无数据≠指标差）。
+    """
+    import math
+
+    metrics = {
+        "recall@10_chunk": "nan",  # 字符串脏值（无守卫则 >= 抛 TypeError）
+        "mrr_chunk": float("nan"),  # NaN float（无守卫则 >= 返 False 误判 fail）
+        "refusal_accuracy": 0.95,  # 正常 float
+    }
+    result = evaluate_gates(metrics)
+    # 字符串值 → N/A（守卫拦截，不抛 TypeError 也不落 fail-close 陷阱）
+    assert result["recall@10_chunk"] == "N/A"
+    assert result["recall@10_chunk_passed"] is None
+    # NaN 也视为 N/A（NaN 与任何值比较都 False，但语义上应是"无数据"）
+    assert result["mrr_chunk"] == "N/A"
+    assert result["mrr_chunk_passed"] is None
+    # 正常 float 仍正常评估
+    assert result["refusal_accuracy_passed"] is True
+    # overall 不受脏值影响（有 1 项正常评估且达标 → True）
+    assert result["overall_passed"] is True
+    # 确认不是 NaN 泄漏
+    assert not isinstance(result["recall@10_chunk"], float) or not math.isnan(
+        result["recall@10_chunk"]
+    )
+
+
+def test_evaluate_gates_inf_value_is_na() -> None:
+    """审视复审：inf/-inf 视为 N/A（函数名 _is_finite_metric 暗示 finite，须挡 inf）。
+
+    原 R4 实现用 not math.isnan 只挡 NaN，漏 inf——inf >= 0.90 为 True 会被误判达标。
+    改 math.isfinite 后一并挡掉。此测试锁定该行为（删 isfinite 改回 isnan 会变红）。
+    """
+    metrics = {
+        "recall@10_chunk": float("inf"),  # inf 会被 >= 0.90 判 True（误达标）
+        "mrr_chunk": 0.85,
+    }
+    result = evaluate_gates(metrics)
+    assert result["recall@10_chunk"] == "N/A"  # inf 被守卫挡下，不泄漏
+    assert result["recall@10_chunk_passed"] is None
+    assert result["mrr_chunk_passed"] is True
+    assert result["overall_passed"] is True
+
+
+def test_evaluate_gates_none_value_is_na() -> None:
+    """R4：值为 None → 视为 N/A（防 'None >= 0.90' TypeError）。
+
+    场景：run_faithfulness 对某指标返回 None（评估失败），聚合进 metrics。
+    """
+    metrics = {
+        "recall@10_chunk": None,
+        "mrr_chunk": 0.85,
+    }
+    result = evaluate_gates(metrics)
+    assert result["recall@10_chunk"] == "N/A"
+    assert result["recall@10_chunk_passed"] is None
+    assert result["mrr_chunk_passed"] is True
+    assert result["overall_passed"] is True

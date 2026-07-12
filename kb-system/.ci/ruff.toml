@@ -22,4 +22,4 @@ quote-style = "double"
 indent-style = "space"
 
 [lint.isort]
-known-first-party = ["clean", "ingest", "parse", "index", "retrieval", "authz", "eval"]
+known-first-party = ["chunk", "clean", "gen", "ingest", "parse", "index", "retrieval", "authz", "eval"]

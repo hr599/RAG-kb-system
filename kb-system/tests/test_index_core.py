@@ -484,3 +484,249 @@ def test_get_indexed_doc_ids_filters_current(db_session: Session) -> None:
     db_session.commit()
     ids = get_indexed_doc_ids(db_session)
     assert d1.doc_id in ids and d2.doc_id not in ids
+
+
+# ── run_reconcile_job（§5.24 对账 job 化）──────────────────────────────
+# 落 job_log 表 + 三态（ok/mismatch/error）+ 跨 session 持久化验证
+from index.reconcile import run_reconcile_job  # noqa: E402
+from ingest.models import JobLog  # noqa: E402
+
+
+def test_run_reconcile_job_consistent_persists(db_session: Session) -> None:
+    """一致对账落 job_log 一行 status=ok + 三方计数 + 跨 session 可读。"""
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+    expected = vs.count()
+
+    r = run_reconcile_job(db_session, vs, fts)
+    assert r.consistent and r.job_status == "ok"
+
+    rows = list(db_session.scalars(select(JobLog).where(JobLog.job_type == "reconcile")))
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.status == "ok"
+    assert row.consistent is True
+    assert row.pg_count == row.es_count == row.milvus_count == expected
+    assert row.milvus_tolerance == 0  # 默认严格
+    assert row.started_at <= row.finished_at
+
+
+def test_run_reconcile_job_mismatch_persists(db_session: Session) -> None:
+    """不一致对账落 status=mismatch + detail 含原因。"""
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+    # 制造 ES 偏差（硬核不一致）
+    fts._docs.pop(next(iter(fts._docs)))
+
+    r = run_reconcile_job(db_session, vs, fts)
+    assert not r.consistent and r.job_status == "mismatch"
+
+    row = db_session.scalars(select(JobLog).where(JobLog.job_type == "reconcile")).one()
+    assert row.status == "mismatch"
+    assert row.consistent is False
+    assert "ES" in (row.detail or "")
+
+
+def test_run_reconcile_job_persist_false_no_row(db_session: Session) -> None:
+    """persist=False 不落库（测试用路径）——返回结果仍带 job_status。"""
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+
+    r = run_reconcile_job(db_session, vs, fts, persist=False)
+    assert r.job_status == "ok"
+    rows = list(db_session.scalars(select(JobLog)))
+    assert len(rows) == 0
+
+
+def test_run_reconcile_job_error_persists_then_reraises(db_session: Session) -> None:
+    """异常时落 status=error 记录后向上抛（不吞异常）——运维能查 job 为何挂。"""
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+
+    # 让 vector_store.count() 抛异常（模拟 Milvus 不可达）
+    import pytest
+
+    class _ExplodingStore:
+        def count(self):
+            raise RuntimeError("milvus unreachable")
+
+    with pytest.raises(RuntimeError, match="milvus unreachable"):
+        run_reconcile_job(db_session, _ExplodingStore(), fts)
+
+    rows = list(db_session.scalars(select(JobLog).where(JobLog.job_type == "reconcile")))
+    assert len(rows) == 1
+    assert rows[0].status == "error"
+    assert "milvus unreachable" in (rows[0].detail or "")
+
+
+def test_run_reconcile_job_persists_across_session(db_session: Session, sqlite_engine) -> None:
+    """job_log 真落库（非 session 内存）——跨 session 读得到（验 S1 同款假绿陷阱）。"""
+    from sqlalchemy.orm import sessionmaker
+
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+    index_one(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_id=doc.doc_id,
+    )
+    db_session.commit()
+
+    run_reconcile_job(db_session, vs, fts)
+    db_session.close()
+
+    # 新 session 读——若 commit 没生效则读不到（S1 同款陷阱）
+    sb = sessionmaker(bind=sqlite_engine, future=True)()
+    try:
+        rows = list(sb.scalars(select(JobLog).where(JobLog.job_type == "reconcile")))
+        assert len(rows) == 1
+        assert rows[0].status == "ok"
+    finally:
+        sb.close()
+
+
+def test_run_index_batch_commit_each_false_also_persists(
+    db_session: Session, sqlite_engine
+) -> None:
+    """兜底 commit（§5.24 对齐 run_acl_refresh）：commit_each=False 时 indexed_at/status 跨 session 可读。
+
+    原先 run_index_batch 循环结束无 finally commit（与 run_acl_refresh 不对称），
+    commit_each=False 下最后的 indexed_at 改动会随 session 退出丢失——与 S1 同款陷阱。
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    from index.runner import run_index_batch
+
+    st = InMemoryParsedStorage()
+    doc = _make_chunked_doc(db_session, st)
+    emb, vs, fts = _stores()
+
+    run_index_batch(
+        session=db_session,
+        storage=st,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        doc_ids=[doc.doc_id],
+        commit_each=False,
+    )
+    db_session.close()
+
+    # 新 session 读——若兜底 commit 没生效则 status/indexed_at 未落库
+    sb = sessionmaker(bind=sqlite_engine, future=True)()
+    try:
+        doc_b = sb.get(Document, doc.doc_id)
+        assert doc_b.status == "indexed"
+        chunks = list(sb.scalars(select(Chunk).where(Chunk.doc_id == doc.doc_id)))
+        assert any(c.indexed_at is not None for c in chunks)
+    finally:
+        sb.close()
+
+
+def test_run_index_batch_commit_each_false_atomic_rollback_on_error(
+    db_session: Session, sqlite_engine
+) -> None:
+    """审视 I2：commit_each=False 异常路径无条件 rollback，回滚 session 内所有未提交改动。
+
+    场景：doc_ok 先成功 index_one（内部已设 status=indexed，但 commit_each=False 未 per-doc
+    commit）；doc_bad 的 upsert 抛异常 → 异常路径无条件 rollback（session 级全量，非 savepoint）。
+    结果：doc_ok 的成功改动也被回滚（status 回到 chunked）。
+
+    语义说明：这是 session 级 rollback（回滚到 transaction 起点），**非** all-or-nothing
+    整批原子——若批内 doc_5 失败后 doc_6-10 成功，doc_6-10 仍会被兜底 commit 落库。
+    本测试覆盖 2-doc 特例（恰好 doc_ok 是失败前唯一成功文档）。
+
+    防 I2 假绿：若删异常路径的 session.rollback()，doc_ok 的改动会被兜底 commit 落库
+    （status=indexed），此测试的 ok_id 断言变红（已 mutation 验证）。
+    """
+    from sqlalchemy.orm import sessionmaker
+
+    from index.runner import run_index_batch
+
+    st = InMemoryParsedStorage()
+    doc_ok = _make_chunked_doc(db_session, st)
+    doc_bad = _make_chunked_doc(db_session, st)
+    db_session.commit()
+
+    # 让 doc_bad 的 vector_store.upsert 抛异常（第 2 次调用 = doc_bad）
+    call_count = {"n": 0}
+    orig_upsert = InMemoryVectorStore.upsert
+
+    def _flaky_upsert(self, rows, *a, **k):  # type: ignore[no-untyped-def]
+        call_count["n"] += 1
+        if call_count["n"] == 2:  # 第二次（doc_bad）抛异常
+            raise RuntimeError("simulated index failure")
+        return orig_upsert(self, rows, *a, **k)
+
+    emb, vs, fts = _stores()
+    InMemoryVectorStore.upsert = _flaky_upsert  # type: ignore[method-assign]
+    ok_id, bad_id = doc_ok.doc_id, doc_bad.doc_id
+    try:
+        run_index_batch(
+            session=db_session,
+            storage=st,
+            embedder=emb,
+            vector_store=vs,
+            fulltext_store=fts,
+            doc_ids=[ok_id, bad_id],
+            commit_each=False,
+        )
+    finally:
+        InMemoryVectorStore.upsert = orig_upsert  # type: ignore[method-assign]
+    db_session.close()
+
+    sb = sessionmaker(bind=sqlite_engine, future=True)()
+    try:
+        # 核心断言：doc_ok 成功 index_one 但因 doc_bad 失败触发整批 rollback，status 回 chunked。
+        # 删异常路径的 rollback() → doc_ok 的改动被兜底 commit 落库 → status=indexed → 此断言红。
+        assert sb.get(Document, ok_id).status == "chunked", (
+            "commit_each=False 异常路径 rollback：doc_bad 失败应触发 session rollback，doc_ok 未提交改动也回滚"
+        )
+        # doc_bad 失败，status 仍是 chunked（index_one 异常前未改 status）
+        assert sb.get(Document, bad_id).status == "chunked"
+    finally:
+        sb.close()

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -26,7 +27,7 @@ from sqlalchemy.orm import Session
 from index.core import _NON_INDEXABLE_TYPES
 from index.es_store import FullTextStore
 from index.milvus_store import VectorStore
-from ingest.models import Chunk, Document
+from ingest.models import Chunk, Document, JobLog
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,8 @@ class ReconcileResult:
     es: int
     consistent: bool
     detail: str = ""
+    # job 化运行时的状态（reconcile() 纯函数路径下留空；run_reconcile_job 填充）
+    job_status: str = ""
 
 
 def count_pg_indexed(session: Session) -> int:
@@ -93,4 +96,68 @@ def reconcile(
     )
 
 
-__all__ = ["ReconcileResult", "count_pg_indexed", "reconcile"]
+def run_reconcile_job(
+    session: Session,
+    vector_store: VectorStore,
+    fulltext_store: FullTextStore,
+    *,
+    milvus_tolerance: int = 0,
+    persist: bool = True,
+) -> ReconcileResult:
+    """对账并落 job_log（progress §5.24 job 化）。
+
+    包裹 reconcile() 纯函数，加：起止时间记录 + 结果落 job_log 表 + 状态三态
+    （ok/mismatch/error）。异常时也落一条 status=error 的记录（方便运维查为何 job 挂），
+    再向上抛（不吞异常——对账失败该让调用方知道）。
+
+    persist=False 时不落库（测试用）；仍返回带 job_status 的 ReconcileResult。
+    job_status：ok（一致）/ mismatch（不一致）/ error（异常）。
+    """
+    started = datetime.now(UTC)
+    try:
+        r = reconcile(session, vector_store, fulltext_store, milvus_tolerance=milvus_tolerance)
+    except Exception:
+        # 异常也落记录（若 persist），然后向上抛——不吞
+        finished = datetime.now(UTC)
+        if persist:
+            import traceback
+
+            session.add(
+                JobLog(
+                    job_type="reconcile",
+                    started_at=started,
+                    finished_at=finished,
+                    status="error",
+                    milvus_tolerance=milvus_tolerance,
+                    detail=traceback.format_exc()[:2000],
+                )
+            )
+            try:
+                session.commit()
+            except Exception:  # noqa: BLE001 - 落库失败不能掩盖原始异常
+                logger.exception("run_reconcile_job: 落 error 记录失败")
+                session.rollback()
+        raise
+    finished = datetime.now(UTC)
+    status = "ok" if r.consistent else "mismatch"
+    r.job_status = status
+    if persist:
+        session.add(
+            JobLog(
+                job_type="reconcile",
+                started_at=started,
+                finished_at=finished,
+                status=status,
+                pg_count=r.pg_indexed,
+                milvus_count=r.milvus,
+                es_count=r.es,
+                consistent=r.consistent,
+                milvus_tolerance=milvus_tolerance,
+                detail=r.detail,
+            )
+        )
+        session.commit()
+    return r
+
+
+__all__ = ["ReconcileResult", "count_pg_indexed", "reconcile", "run_reconcile_job"]

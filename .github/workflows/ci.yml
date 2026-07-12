@@ -1,0 +1,43 @@
+# CI：push/PR 跑 lint + 单测（progress §5.24）
+#
+# 只跑不依赖外部 docker 栈的检查（ruff + pytest）。
+# pytest 550 用例全用 sqlite 内存库 + InMemory 替身，不需要 Milvus/ES/TEI/PG。
+# 连栈的检查（reconcile/eval --gate/压测）需本机跑——GitHub Actions runner 连不到本机 docker。
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+# 同分支新 push 取消旧 run（省额度）
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kb-system
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        # dev（ruff/pytest）+ parse（pymupdf/fitz，test_parse_fast 用）+ office（python-docx，test_parse_native 用）
+        run: uv sync --extra dev --extra parse --extra office
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: pytest
+        run: uv run pytest

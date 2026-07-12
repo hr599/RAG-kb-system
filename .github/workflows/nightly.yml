@@ -1,0 +1,47 @@
+# Nightly：定时跑 lint + 单测 + 代码侧 eval 纯函数检查（progress §5.24）
+#
+# ⚠ 边界说明：GitHub Actions runner 在云端，连不到本机 docker 栈
+# （PG/Milvus/ES/TEI）。所以 nightly 只覆盖不依赖栈的检查：
+#   - ruff lint + format（与 ci.yml 同）
+#   - pytest 全量（含 eval 纯函数测试：metrics/gates/extract_trap 等）
+#   - migration DDL 离线生成（alembic upgrade --sql，验 PG 方言不坏）
+#
+# 连栈检查（reconcile --job / eval --gate --smoke / load_test / HyDE A/B）需在本机
+# docker 栈在线时手动跑——这些是"开发者本机"职责，不放云端。
+name: nightly
+
+on:
+  schedule:
+    # 每天 UTC 18:00（北京时间次日 02:00）
+    - cron: "0 18 * * *"
+  workflow_dispatch: # 允许手动触发
+
+jobs:
+  lint-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: kb-system
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        # dev（ruff/pytest）+ parse（pymupdf/fitz）+ office（python-docx）
+        run: uv sync --extra dev --extra parse --extra office
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: pytest（全量，含 eval 纯函数）
+        run: uv run pytest
+
+      - name: Migration DDL 离线生成（验 PG 方言）
+        run: uv run alembic upgrade head --sql > /dev/null

@@ -404,7 +404,61 @@ def test_main_no_gate_exits_0(monkeypatch, tmp_path) -> None:  # type: ignore[no
     assert rc == 0
 
 
-# ── 整体审视 R4：evaluate_gates 对非数值值（脏数据）守卫 ──
+# ── §5.24 退出码三段区分：补 return 1 / return 3 测试覆盖 ──
+# E1 原测试漏了 golden 缺失（return 1）分支；本轮加基础设施异常（return 3）。
+# 约定：0=成功 / 1=输入配置错误 / 2=门禁失败 / 3=基础设施不可达
+
+
+def test_main_golden_missing_exits_1(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """§5.24：golden 文件不存在 → return 1（输入/配置错误）。
+
+    E1 原测试都用 _write_golden 造合法文件，漏了 :286-288 的文件缺失分支。
+    """
+    import eval.run_eval as run_eval_mod
+
+    missing = tmp_path / "does_not_exist.jsonl"
+    rc = run_eval_mod.main(["--golden", str(missing), "--k", "10"])
+    assert rc == 1
+
+
+def test_main_infra_error_exits_3(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """§5.24：基础设施异常（连不上栈）→ return 3，与门禁失败（2）区分。
+
+    让 CI 能区分"评估没跑成（栈挂了）"vs"评估跑了但门禁没过（return 2）"。
+    """
+    import httpx
+
+    import eval.run_eval as run_eval_mod
+
+    golden_path = _write_golden(tmp_path)
+
+    def _raise_infra(golden, k=10):  # type: ignore[no-untyped-def]
+        raise httpx.ConnectError("Milvus unreachable")
+
+    monkeypatch.setattr(run_eval_mod, "run_eval", _raise_infra)
+    rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10", "--gate"])
+    assert rc == 3
+
+
+def test_main_programming_error_not_caught_as_infra(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """§5.24：编程 bug（ValueError 等）不被误判为基础设施 → 冒泡（非 return 3）。
+
+    防假绿：若把 _INFRA_EXC 写得太宽（含 ValueError），编程 bug 会被吞成 return 3。
+    """
+    import eval.run_eval as run_eval_mod
+
+    golden_path = _write_golden(tmp_path)
+
+    def _raise_bug(golden, k=10):  # type: ignore[no-untyped-def]
+        raise ValueError("programming bug")
+
+    monkeypatch.setattr(run_eval_mod, "run_eval", _raise_bug)
+    import pytest
+
+    with pytest.raises(ValueError):
+        run_eval_mod.main(["--golden", str(golden_path), "--k", "10"])
+
+
 # 问题：value >= threshold 对 str/None 抛 TypeError（崩溃），对 NaN 返回 False（静默误判 fail），
 # 对 inf 返回 True（静默误判 pass）。生产路径 compute_metrics 用 round 保证有限 float，但未来
 # RAGAS 集成或 CI 聚合多源结果时可能注入脏值。修法：_is_finite_metric 守卫，非有限数值

@@ -65,8 +65,11 @@ def run_index_batch(
             logger.exception("run_index_batch: doc_id=%s 索引异常", doc_id)
             stats.failed += 1
             stats.failed_doc_ids.append(doc_id)
-            if commit_each:
-                session.rollback()
+            # 无条件 rollback（审视 I2）：index_one 抛异常前可能已改 indexed_at/status，
+            # commit_each=False 时若不 rollback，循环后兜底 commit 会提交这些半完成脏数据
+            # （PG 标 indexed 但 Milvus/ES 可能没写全 → 对账假绿蒙蔽）。
+            # commit_each=True 时 rollback 后该文档改动丢失（符合"单文档失败不回滚其他"语义）。
+            session.rollback()
             continue
 
         if r.skipped:
@@ -94,6 +97,10 @@ def run_index_batch(
 
     processed = stats.indexed + stats.failed
     stats.failure_rate = stats.failed / processed if processed else 0.0
+    # 兜底 commit（对齐 run_acl_refresh 的 S1 修复）：commit_each=False 时整批改动在此落库，
+    # 防止 indexed_at/status 在 session 退出后丢失（与 run_acl_refresh 的 acl_version 同理）。
+    if not commit_each:
+        session.commit()
     logger.info(
         "索引批处理完成: total=%d indexed=%d skipped=%d failed=%d chunks=%d paused=%s",
         stats.total,

@@ -24,18 +24,28 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from uuid import UUID
 
+import httpx
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from index.core import get_chunked_doc_ids, get_indexed_doc_ids
-from index.reconcile import reconcile
+from index.reconcile import reconcile, run_reconcile_job
 from index.runner import run_acl_refresh, run_index_batch
 from ingest.config import get_settings
 from ingest.models import Base
+
+# §5.24 退出码三段区分：基础设施异常（连不上 PG/Milvus/ES/TEI）→ return 3，
+# 其余异常（编程 bug、数据错误）→ return 1。让运维/cron 能区分"栈挂了"vs"代码/数据问题"。
+# OSError 已覆盖 ConnectionError（其子类）+ socket/DNS 层，故不单列 ConnectionError。
+_INFRA_EXC: tuple[type[Exception], ...] = (
+    httpx.TransportError,  # TEI embed/rerank 客户端连接层
+    OSError,  # socket/DNS/连接拒绝（含 ConnectionError 子类）
+)
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +103,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="对账时 Milvus num_entities 近似值的容差（默认 0 严格；>0 吸收 compaction 滞后）",
     )
     parser.add_argument(
+        "--job",
+        action="store_true",
+        help="对账时落 job_log 记录（progress §5.24 job 化）；不加拉无历史",
+    )
+    parser.add_argument(
         "--refresh-acl",
         action="store_true",
         help="把 doc.acl_groups 刷进 ES（ACL-only，不重 embed；progress B1）",
@@ -112,13 +127,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     session = SessionLocal()
     try:
         if args.reconcile:
-            r = reconcile(
-                session, vector_store, fulltext_store, milvus_tolerance=args.milvus_tolerance
-            )
-            print(
-                f"对账: PG={r.pg_indexed} Milvus={r.milvus} ES={r.es} "
-                f"consistent={r.consistent} {r.detail}"
-            )
+            if args.job:
+                r = run_reconcile_job(
+                    session,
+                    vector_store,
+                    fulltext_store,
+                    milvus_tolerance=args.milvus_tolerance,
+                )
+                print(
+                    f"对账(job): PG={r.pg_indexed} Milvus={r.milvus} ES={r.es} "
+                    f"consistent={r.consistent} status={r.job_status} {r.detail}"
+                )
+            else:
+                r = reconcile(
+                    session, vector_store, fulltext_store, milvus_tolerance=args.milvus_tolerance
+                )
+                print(
+                    f"对账: PG={r.pg_indexed} Milvus={r.milvus} ES={r.es} "
+                    f"consistent={r.consistent} {r.detail}"
+                )
             return 0 if r.consistent else 2
 
         if args.refresh_acl:
@@ -158,6 +185,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if stats.paused:
             print(f"⚠ 因失败率 {stats.failure_rate:.1%} 超阈值暂停")
         return 0
+    except _INFRA_EXC as e:
+        # §5.24：基础设施异常（栈不可达）→ return 3，与编程 bug（return 1）区分
+        logger.exception("索引运行失败：基础设施不可达")
+        print(
+            f"基础设施错误：{type(e).__name__}: {e}。检查 PG/Milvus/ES/TEI 服务是否在线。",
+            file=sys.stderr,
+        )
+        return 3
     except Exception:
         logger.exception("索引运行失败")
         return 1

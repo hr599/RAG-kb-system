@@ -30,6 +30,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import httpx
+
 from authz.core import AclChecker, User
 from eval.metrics import mean_ndcg_at_k, mean_recall_at_k, mrr
 from ingest.config import get_settings
@@ -266,6 +268,20 @@ def run_eval(golden: list[dict], *, k: int = 10) -> dict:
     return metrics
 
 
+# 退出码约定（progress §5.24 三段区分，CI 据码区分失败类型）：
+#   0 = 成功（评估完成；带 --gate 则门禁通过）
+#   1 = 输入/配置错误（golden 文件不存在、参数无效）
+#   2 = 门禁失败（指标低于阈值、全 N/A 兜底）
+#   3 = 基础设施错误（连不上 PG/Milvus/ES/TEI，评估无法进行）
+# 基础设施异常元组：网络/连接层错误（httpx.TransportError 覆盖 ConnectError/Timeout 等）。
+# HTTPStatusError 不算基础设施（4xx/5xx 可能是配置/服务逻辑问题，冒泡让 traceback 诊断）。
+# OSError 已覆盖 ConnectionError（其子类）+ socket/DNS 层，故不单列 ConnectionError。
+_INFRA_EXC: tuple[type[Exception], ...] = (
+    httpx.TransportError,  # 连接/网络/超时（TEI/LiteLLM 客户端）
+    OSError,  # socket/DNS/连接拒绝（含 ConnectionError 子类）
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="M4 检索评估 + 门禁（审视 B2/I1：门禁接入）")
     parser.add_argument("--smoke", action="store_true", help="用内置 smoke 集")
@@ -288,7 +304,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     golden = _load_golden(path)
-    metrics = run_eval(golden, k=args.k)
+    # §5.24 退出码三段：基础设施异常（连不上栈）→ return 3，而非冒泡 traceback。
+    # 让 CI 能区分"评估没跑成（基础设施）"vs"评估跑了但门禁没过（return 2）"。
+    try:
+        metrics = run_eval(golden, k=args.k)
+    except _INFRA_EXC as e:
+        print(
+            f"评估无法进行：基础设施不可达（{type(e).__name__}: {e}）。"
+            "检查 PG/Milvus/ES/TEI 服务是否在线。",
+            file=sys.stderr,
+        )
+        return 3
     print(f"评估结果（{path.name}, n={metrics['n']}）: {metrics}")
 
     if args.gate:

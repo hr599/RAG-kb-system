@@ -1079,6 +1079,86 @@ ruff check 全过；**`python -m pytest` = 537 passed**（基线 531 + R1/R2/R6 
 
 ---
 
+## §5.24 进 M5 前工程地基：对账 job 化 + 退出码三段 + CI 接入（2026-07-12）
+
+§5.23 M5 前置清零后，进 M5 主体前先收"反复登记、代码侧就位、只差接线"的工程债。三项：
+① 对账 job 化（落 job_log，M3 DoD"连续 3 天零差异"的状态机地基）；② 退出码三段区分
+（0/1/2/3，CI 据码区分失败类型）；③ CI 接入（GitHub Actions，首次从零 CI 到有）。
+
+### Phase A：对账 job 化
+
+- **migration 0005 建job_log 表**：`id/job_type/started_at/finished_at/status/pg_count/milvus_count/
+  es_count/consistent/milvus_tolerance/detail`。PG BIGSERIAL + 索引 `ix_job_log_type_started`。
+- **BigIntIdentity variant**（`BigInteger→Integer` sqlite）：sqlite 的 rowid 自增只对
+  `INTEGER PRIMARY KEY` 生效，BigInteger 渲染的 BIGINT 不触发自增（NOT NULL constraint failed）。
+  AuditLog.id 同款潜伏 bug 顺带修（M5 写入前修掉）。PG 仍走 BIGSERIAL（migration 0005 锁死）。
+- **`run_reconcile_job`**（reconcile.py）：包裹 `reconcile()` 纯函数，加起止时间 + 落 job_log
+  + 三态（ok/mismatch/error）。异常时落 status=error 记录后 re-raise（不吞）。`persist=False`
+  不落库（测试用）。`ReconcileResult` 加 `job_status` 字段。
+- **cli `--job` 标志**：`python -m index.cli --reconcile --job` 落库；不加保持原 reconcile（向后兼容）。
+- **run_index_batch 兜底 commit**（对齐 run_acl_refresh S1）：`commit_each=False` 时循环后
+  `session.commit()`，防 indexed_at/status 丢失。**异常路径无条件 rollback**（审视 I2）：
+  防半完成脏数据被兜底 commit 落库蒙蔽对账（session 级全量 rollback，非 all-or-nothing）。
+
+### Phase B：退出码三段区分
+
+约定（`.ci/README.md` + 各 main docstring）：`0`成功 / `1`输入配置错误 / `2`门禁或对账失败 /
+`3`基础设施错误。`_INFRA_EXC = (httpx.TransportError, OSError)`（OSError 已覆盖 ConnectionError
+子类，去冗余）。
+
+- **run_eval.py main()**：补 `return 3`（基础设施异常捕获）；原 `return 1`（golden 缺失）、
+  `return 2`（k 守卫/门禁失败）保留。
+- **index/cli.py main()**：`except Exception: return 1` 拆为 `except _INFRA_EXC: return 3`
+  + `except Exception: return 1`。
+- **argparse parser.error() 撞码 2**：标准库硬编码退出码 2（参数缺失），与"门禁失败"撞码。
+  不强行对抗标准库，约定里如实标注"退出码 2 统一视为需人工介入"。
+
+### Phase C：CI 接入（首次从零 CI 到有）
+
+- **`.github/workflows/ci.yml`**（push/PR）：lint（ruff check + format check）+ 单测（550 用例，
+  sqlite 内存库，不需要 docker 栈）。`working-directory: kb-system`。
+- **`.github/workflows/nightly.yml`**（cron UTC 18:00 + 手动）：同 ci + `alembic upgrade head --sql`
+  离线 DDL 生成（验 PG 方言）。
+- **`[tool.uv] package = false`**（自审 B1）：kb-system 多包仓库不打包自身，否则 hatchling 因
+  `packages=[]` 报错（CI 第一步就红）。
+- **`[tool.pytest.ini_options] pythonpath = ["."]`**（自审 N1）：package=false 后 pytest console
+  script 不把 cwd 加 sys.path，`uv run pytest` 报 ModuleNotFoundError。
+- **CI 装 `--extra dev --extra parse --extra office`**：test_parse_fast 需 pymupdf（fitz），
+  test_parse_native 需 python-docx。test_parse_fast 加 `pytest.importorskip("fitz")` 守卫（双保险）。
+- **`.ci/ruff.toml` isort 补 chunk/gen**（与 pyproject 对齐，修文档瑕疵）。
+
+⚠ **边界**：GitHub Actions runner 在云端，**连不到本机 docker 栈**。连栈检查（reconcile --job /
+eval --gate / 压测 / HyDE A/B）仍需本机手动跑——CI 只覆盖不依赖栈的检查。
+
+### 自审：四轮循环收敛
+
+| 轮 | 发现 | 处置 |
+|---|---|---|
+| **1** | 1🔴B1（uv sync 因 packages=[] 失败，CI 第一步红）+ 3🟡（I1 AuditLog scope/I2 commit_each 脏数据/I3 chunk-parse runner 不对称）+ 4🟢 | B1 修（package=false）；I2 修（异常无条件 rollback）；I1 声明（顺带修 AuditLog sqlite bug）；I3 登记（chunk/parse 兜底 commit 待统一）；N1 修（去冗余 ConnectionError） |
+| **2** | 1🟡E1（I2 测试假绿：bad_id 断言 tautology，upsert 在 status 设置前抛）+ 2🟢（N1 uv run pytest 找不到模块 / N2 三 runner 语义不一致） | E1 修（改为测 doc_ok 整批回滚，mutation 验证有效）；N1 修（pythonpath=["."] + importorskip + CI 装 parse/office）；N2 属 I3 登记 |
+| **3** | 1🔴parser.error 撞退出码 2 + 1🟡E1 docstring"整批原子"过强 + 549→550 计数 | 退出码表如实标注 argparse 撞码；docstring 改"session 级 rollback 非 all-or-nothing"；计数同步 |
+| **4** | 无新 blocking/important（assertion message 残留"整批原子"字样，顺手改） | **收敛** |
+
+**教训**：第 1 轮 CI 接入看似简单，实锤踩到 3 个"看起来能过但一跑就红"的坑（packages=[] 导致
+uv sync 失败 / package=false 导致 pytest 找不到模块 / CI 缺 parse 可选组导致 collection error）。
+若无本地用 `uv run pytest`（CI 同款）验证，直接推 CI 会连续红三轮。**CI 接入必须本地用 CI 同款
+命令实跑验证，不能只靠 `python -m pytest`（anaconda 全局环境）的绿。**
+
+### 最终验证
+
+ruff check 全过；**`uv run pytest` = 550 passed**（基线 537 + 阶段一新增 13：run_reconcile_job 5
++ run_index_batch 兜底/原子回滚 2 + 退出码 6：eval_run 3 + index_cli 3）。
+
+**未做（边界）**：
+- chunk/parse runner 兜底 commit 不对称（I3，登记 §7.6 待统一）。
+- job_log 归档/生命周期策略（日级量级远不到需归档，future TODO）。
+- CI 真跑验证（首次 push 后看 GitHub Actions 实际跑通——本地已用 uv run 同款命令验证）。
+- 连栈检查（reconcile --job / eval --gate / 压测）仍需本机手动跑。
+
+**下一步**：阶段二 M4 剩余价值验收（300 golden 代码侧 / HyDE 语义验证 / Milvus dense 调优 / locust 压测）。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成
@@ -1145,6 +1225,7 @@ ruff check 全过；**`python -m pytest` = 537 passed**（基线 531 + R1/R2/R6 
 | 11 | **ACL 双真值源**（整体审视 R1，§5.17）：ES 第 2 层读 `Document.acl_groups` 列，PG 第 3 层读 `doc_acl` 表。设计意图是 doc_acl 权威 + acl_groups 派生缓存，但 `refresh_acl_one` 假设调用方已同步 acl_groups 列 | M5 撤销传播若只改 doc_acl 表不同步列 → ES 第 2 层用过期组过滤 | ✅ **已修（§5.23）**：`refresh_acl_one` 改从 doc_acl 表派生（新函数 `derive_groups_from_acl` 共享派生点），列与表不一致时以表为准纠正列 + warning（一致性校验）。`sync_acl_groups` 复用同函数。N2 不变量保留 |
 | 12 | **AclChecker 缓存无淘汰**（整体审视 R2，§5.17）：`authz/core.py:77` 裸 dict，key=(doc_id,acl_version)，bump 新增 key 旧 key 永不回收，进程级单例长生命周期内存无限增长 | 内存泄漏（安全侧 OK：红线2 满足，新 version→新 key→重查） | ✅ **已修（§5.23）**：改 OrderedDict 手写 LRU（maxsize=4096，命中 move_to_end，超限 popitem(last=False)），零新依赖。None 语义保留。淘汰旧 version key 不影响撤销即时生效 |
 | 13 | **load_user clearance 生产降级**（整体审视 R6，§5.17）：未知用户 clearance=0（静默），生产部署后所有真实用户 clearance=0 | 若管理员误把高密级文档 classification 设 0 当公开 → 撞红线① | ✅ **已修（§5.23）**：`APP_ENV!=dev` 时未知用户抛 ValueError（fail-fast），dev 下保持 clearance=0 + warning。ValueError 经 `_PROGRAMMING_BUG_EXC` 显式 re-raise 不降级为假拒答 |
+| 14 | **三 runner commit_each 语义不一致**（§5.24 自审 I3）：`run_index_batch`（本轮）+ `run_acl_refresh` 有循环后兜底 commit；`chunk/runner.py` + `parse/runner.py` 没有。且 `commit_each=False` 异常路径处理三处各异（index 无条件 rollback / chunk-parse 仅 commit_each=True 时 rollback） | commit_each=False 下调用方心智模型不统一；chunk/parse 的 S1 同款陷阱（兜底 commit 缺失致改动丢失）未修 | ⏸ **登记待统一**：当前 commit_each 默认 True、无生产 caller 传 False（仅测试用），不阻塞。统一时一并修 chunk/parse 兜底 commit + 异常路径 rollback + 配套跨 session 测试 |
 
 ---
 

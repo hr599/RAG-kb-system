@@ -39,9 +39,13 @@ from sqlalchemy.types import JSON
 # - Uuid（SQLAlchemy 2.0 内置）：PG 渲染为原生 UUID，sqlite 渲染为 CHAR(32)，
 #   并自动处理 Python UUID 对象的 bind/result 转换。
 # - TextArrayType：PG 用 ARRAY(Text)，sqlite 回退到 JSON（原生支持 list）。
+# - BigIntIdentity：PG 用 BIGSERIAL（BigInteger），sqlite 回退到 INTEGER——
+#   sqlite 的 rowid 自增只对 INTEGER PRIMARY KEY 生效，BigInteger 渲染的 BIGINT
+#   不触发自增（NOT NULL constraint failed）。审计/job 日志的自增主键用它。
 # 这样 ORM 既能在生产 PG 上用强类型，又能在 sqlite 单测库上建表跑逻辑。
 # PG 方言正确性（gen_random_uuid / UUID[] 等）靠 alembic 迁移在真 PG 上验证。
 TextArrayType = ARRAY(Text).with_variant(JSON(), "sqlite")
+BigIntIdentity = BigInteger().with_variant(Integer(), "sqlite")
 
 
 class Base(DeclarativeBase):
@@ -182,7 +186,7 @@ class AuditLog(Base):
 
     __tablename__ = "audit_log"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BigIntIdentity, primary_key=True, autoincrement=True)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     user_id: Mapped[str | None] = mapped_column(Text)
     # query/view_doc/export/acl_change/admin_op
@@ -240,6 +244,34 @@ class CleaningDiscard(Base):
     )
 
 
+class JobLog(Base):
+    """运维 job 历史记录（progress §5.24 对账 job 化）。
+
+    只追加表。记录每次对账/批处理 job 的起止时间、状态、计数与细节。
+    不与 audit_log 合并——audit_log 是查询审计（query_text/answer_sha256），
+    job_log 是运维 job 专用（pg_count/milvus_count/consistent）。
+
+    migration 0005 建表。status 枚举：ok / mismatch / error（对账三态）。
+    """
+
+    __tablename__ = "job_log"
+
+    id: Mapped[int] = mapped_column(BigIntIdentity, primary_key=True, autoincrement=True)
+    # reconcile / index_batch / acl_refresh / eval_gate
+    job_type: Mapped[str] = mapped_column(Text, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # ok / mismatch / error
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    # 对账三方计数（非对账 job 留 NULL）
+    pg_count: Mapped[int | None] = mapped_column(Integer)
+    milvus_count: Mapped[int | None] = mapped_column(Integer)
+    es_count: Mapped[int | None] = mapped_column(Integer)
+    consistent: Mapped[bool | None] = mapped_column(Boolean)
+    milvus_tolerance: Mapped[int | None] = mapped_column(Integer)
+    detail: Mapped[str | None] = mapped_column(Text)
+
+
 __all__ = [
     "AuditLog",
     "Base",
@@ -247,6 +279,7 @@ __all__ = [
     "CleaningDiscard",
     "DocAcl",
     "Document",
+    "JobLog",
     "ParseFailure",
     "UserGroup",
 ]

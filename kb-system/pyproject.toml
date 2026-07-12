@@ -59,8 +59,15 @@ eval = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv]
+# 多包仓库：kb-system 本身不打包（仅作依赖声明容器），各业务子包（ingest/parse/...）
+# 是平级 namespace 而非 kb-system 的子目录包。package=false 让 uv sync 跳过本项目
+# 的 editable build（否则 hatchling 因 packages=[] 报 "At least one file selection
+# option must be defined"，CI 第一步就红——§5.24 自审 B1）。
+package = false
+
 [tool.hatch.build.targets.wheel]
-# 多包仓库：不打包业务模块，仅作依赖声明容器
+# 保留向后兼容：即使被 build 也产空 wheel（不打包业务模块）
 packages = []
 
 # ───────────────────────────── Ruff ─────────────────────────────
@@ -87,3 +94,7 @@ known-first-party = ["chunk", "clean", "ingest", "parse", "index", "retrieval", 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# package=false（[tool.uv]）后模块不 editable 安装，pytest 需显式把项目根注入 sys.path
+# （审视第 2 轮 N1：否则 `uv run pytest` 报 ModuleNotFoundError: No module named 'ingest'）。
+# pythonpath 跨平台，不依赖 cwd-in-sys.path 的平台相关行为。
+pythonpath = ["."]

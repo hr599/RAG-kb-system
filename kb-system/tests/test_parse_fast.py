@@ -12,12 +12,15 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-import fitz
 import pytest
 
-from parse.parsers import ParsedOutput, ParseError
-from parse.parsers.fast import FastParser, _is_page_furniture
-from parse.router import ParseRoute
+# pymupdf 在 [parse] 可选依赖组（CI 装 --extra parse）。未装时 skip 整个文件
+# 而非 collection error 中断 pytest（审视第 2 轮：CI 首次接入踩到）。
+fitz = pytest.importorskip("fitz")
+
+from parse.parsers import ParsedOutput, ParseError  # noqa: E402
+from parse.parsers.fast import FastParser, _is_page_furniture  # noqa: E402
+from parse.router import ParseRoute  # noqa: E402
 
 
 def _make_pdf(blocks: list[dict]) -> bytes:

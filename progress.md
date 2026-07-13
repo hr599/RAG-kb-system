@@ -1231,7 +1231,7 @@ p95=0.0 假判通过。**评估/压测工具的失败路径必须让上层可感
 ### 最终验证
 
 ruff check 全过；**`uv run pytest` = 569 passed**（基线 550 + 阶段二新增 19：D1 grep 5 + build_golden 2
-+ D2 hyde_probe 3 + D3 milvus_store 3 + D4 load_test 6）。
++ D2 hyde_probe 3 + D3 milvus_store 3 + D4 load_test 6）。**数字已真跑复核准确**：542 个 `def test_` + 5 处 parametrize 展开净增 27 = 569（grep `def test_` 仅数函数定义不计 parametrize case，勿据函数数误判偏低）。
 
 **未做（边界）**：
 - 300 全量 golden 人工标注（周级，ANNOTATION_GUIDE.md 流程，本轮只补代码骨架 + grep 门禁键）。
@@ -1242,6 +1242,29 @@ ruff check 全过；**`uv run pytest` = 569 passed**（基线 550 + 阶段二新
 - 建索引参数（M/efConstruction）调优需重建 collection，留后续。
 
 **下一步**：M5 安全验收主体（撤销传播完整链路 / PII / 注入纵深六项 / 审计 6 类 action），R1/R2/R6 前置已清零、工程地基（CI+对账 job+退出码）已就位。
+
+---
+
+## §5.26 运维事件：Milvus 向量丢失重建 + Docker/磁盘抢救（2026-07-13）
+
+**触发**：Docker Desktop 重启后 Milvus collection `kb_chunks` 向量数据丢失（num_entities→0），PG/ES/MinIO 完好。原地重建过程中踩了一连串环境层面的坑，全部定位并根治。运维细节已沉淀到记忆库（`.claude/.../memory/`：milvus-rebuild-runbook / docker-engine-stopped-analytics-socket / reclaim-docker-wsl-vhdx）。
+
+**结果**：Milvus 恢复至 **PG=Milvus=260,972 一致**、collection 可正常 load、dense 检索恢复；Docker 8 容器 healthy；C 盘从谷底 9.5GB 回收到 53GB。
+
+| # | 问题 | 根因 | 处置 |
+|---|---|---|---|
+| E1 | 笔记本 i5-13500H 全量 26 万 chunk 一口气 embed → **过热保护自动关机**（连关 3 次） | 持续满载 | `_milvus_rebuild.py` 改**单进程 `--loop` 分批（30/批）+ 批间降温（COOLDOWN=90）**，`_rebuild_batched.sh` 瘦身为其启动器 |
+| E2 | 重建脚本按 doc 查 Milvus 续传 → **`Collection.load()` 卡 `Loading 50%` 死等** | Docker 丢数据后 segment/索引不一致，load 永不完成 | 重建改 `ensure_collection(load=False)`（upsert 无需 load）；续传改**本地 checkpoint 文件**（`.milvus_rebuild.ckpt`，flush 后才写，抗断电），不碰任何会 hang 的 Milvus query。删掉了 `existing_chunk_ids_for_doc` |
+| E3 | 早期 bash 循环驱动被 kill 后**子壳残留、用新代码重生 python → 双驱动并发**（双份发热、checkpoint 双写） | git-bash `$(...)` fork 子壳共享命令行 | 弃用 bash 循环，改单 python 进程内部循环；排障时用 `Get-CimInstance ... CommandLine -match` 精确杀 |
+| E4 | PG 连接瞬断致重建崩溃退出（exit 1） | 单文档 except 里 `session.rollback()` 自身抛错逃逸掀翻整个 loop | except 内 `contextlib.suppress(Exception)` 包裹 rollback；下一批用新 session 重连自愈 |
+| E5 | 补齐后 Milvus(254,711) < PG(260,972) 差 6,261 | 崩溃/双写期 37 篇 partial-flush、被 checkpoint 误记完成 | 逐 doc 比对 Milvus/PG chunk 数揪出 37 篇，从 checkpoint 删除后重跑补齐（github 短文件可索引 chunk=0 属正常跳过、非缺口） |
+| E6 | Docker Desktop 引擎反复起不来 / "Docker Engine stopped" / Restart 无反应 | `run\userAnalyticsOtlpHttp.sock`（遥测 OTLP）变成删不掉的坏 AF_UNIX reparse 文件，卡启动清理 | `settings-store.json` 加 `AnalyticsEnabled:false` + 提权脚本挪走整个 `run` 目录（Docker 重建干净 run）；WSL 本身正常（分发能 boot） |
+| E7 | 反复重建把 `docker_data.vhdx` 撑到 84GB、C 盘剩 9.5GB | 动态稀疏 vhdx 只涨不缩；`/var/lib/milvus/data` 堆 37G 陈旧段 | ①Milvus GC 调紧（`DATACOORD_GC_*=60`，写入 compose）→ data 37G→4G；②容器内 `fstrim`（postgres:16 挂卷）discard 空闲块；③停 Docker+`wsl --shutdown`+`diskpart compact` → vhdx 79.9→46.8G。**Win Home 无 Hyper-V/Optimize-VHD；单 compact/零填充无效且危险** |
+| E8 | 内存打崩致 TEI embed 超时卡住 | `.wslconfig` 限 WSL 8GB，但 RAGFlow 容器（各含 ES 2.6G）与 kb-system 同跑挤爆 | `docker stop ragflow-server ragflow-es-01`；`.wslconfig` memory=8GB/swap=6GB/autoMemoryReclaim=gradual |
+
+**代码/配置改动**：`index/_milvus_rebuild.py`（续传重写 + `--loop`/`--cooldown` + rollback 硬化）、`index/milvus_store.py`（`ensure_collection(load=)`）、`tests/test_milvus_rebuild.py`、`_rebuild_batched.sh`、`deploy/docker-compose.infra.yml`（Milvus GC env）、`~/.wslconfig`。全套单测绿。
+
+**遗留**：Milvus 建索引参数调优（M/efC）仍需重建 collection，留后续；RAGFlow 容器停用中（省内存），需要时手动 start。
 
 ---
 
@@ -1335,7 +1358,7 @@ ruff check 全过；**`uv run pytest` = 569 passed**（基线 550 + 阶段二新
 
 ## §7.2 架构增强待办（2026-07-10 全栈架构复盘新增，非 M2 范围，M4/M9 决策）
 
-**背景**：对照标准 RAG 能力清单复盘设计文档，18 项能力中 **15 项已设计完备**——版本管理（§3.3.1/§5.5 `logical_key`+`is_current` 多版本指针切换）、三层 ACL（§6.1）、元数据 manifest（§3.3.1）、混合检索（§5.2 库内+跨引擎双层 RRF）、关键词检索（ES BM25+ik §3.5 + agentic grep §5.3）、rerank（§5.2）、topk/阈值（§5.2/§5.4/§5.6）、两级去重（SHA256 + chunk MinHash）、生成边界（§5.6 无来源不陈述）、拒答（§5.6 + golden 拒答陷阱 30 条，门禁≥0.90）、引用后校验（字符重叠+NLI，faithfulness≥0.85）、评估分层（§8 golden 300 + 专项集 + CI 门禁 + 压测/容量轨）、反馈闭环（§10.2）、差评快照（§8.5）。仅下列 2 项为增强空间，**均经专业审视附前置条件/风险，避免过度设计**。
+**背景**：对照标准 RAG 能力清单复盘设计文档，18 项能力中 **15 项已设计完备**——版本管理（§3.3.1/§5.5 `logical_key`+`is_current` 多版本指针切换）、三层 ACL（§6.1）、元数据 manifest（§3.3.1）、混合检索（§5.2 库内+跨引擎双层 RRF）、关键词检索（ES BM25+ik §3.5 + agentic grep §5.3）、rerank（§5.2）、topk/阈值（§5.2/§5.4/§5.6）、两级去重（SHA256 + chunk MinHash）、生成边界（§5.6 无来源不陈述）、拒答（§5.6 + golden 拒答陷阱 30 条，门禁≥0.90）、引用后校验（runtime 字符重叠 3-gram Jaccard + NLI 二级可选，faithfulness≥0.85 属 offline RAGAS eval 门禁非运行时）、评估分层（§8 golden 300 + 专项集 + CI 门禁 + 压测/容量轨）、反馈闭环（§10.2）、差评快照（§8.5）。仅下列 2 项为增强空间，**均经专业审视附前置条件/风险，避免过度设计**。
 
 | # | 待办 | 归属 | 专业结论（含风险与前置） |
 |---|---|---|---|
@@ -1423,7 +1446,7 @@ ruff check 全过；**`uv run pytest` = 569 passed**（基线 550 + 阶段二新
 | v2 实施流程 | v2.1 | `RAG企业知识管理系统实施流程_v2.md` | 16 周 WBS，1000 份规模，工程执行版 |
 | 项目设计文档 | v1.1 | `RAG企业知识管理系统-项目设计文档.md` | 10 章+附录，1000 份规模 |
 | 项目进度 | v1.0 | `progress.md`（本文档） | 里程碑跟踪与当前状态 |
-| 系统代码 | M5 前置修复 | `kb-system/` | 14 目录（+ hyde/grep_router/faithfulness/_build_golden/_stream_probe/load_test），M0 基座 + M1 入库 + M2 四路解析 + clean + M3 chunk + index 双写 + **M4 检索核心 + Phase 2a-g（生成溯源/grep/eval 门禁/SSE 流式/p95 并行/TEI 优化/HyDE/golden 骨架）+ M5 前置 R1/R2/R6 安全修复**（retrieval + authz + gen + eval + index，537 单测）；全量索引 260,972 对账一致；retrieve() 三路并行 + rerank 批并发 + HyDE 二次检索 + grep 第三路召回 + /chat 非流式 + /chat/stream 流式 + eval 门禁 + p95 压测；AclChecker LRU + refresh_acl_one 派生 + load_user prod 降级；自审历轮循环收敛；下一步 M5 主体/M4 价值验收 |
+| 系统代码 | M5 前置修复 | `kb-system/` | 10 代码子包（ingest/parse/clean/chunk/index/retrieval/gen/eval/authz/tests）+ 4 非子包目录（alembic 迁移/deploy 部署/.ci 配置/.ingest-state 运行时）（+ hyde/grep_router/faithfulness/_build_golden/_stream_probe/load_test），M0 基座 + M1 入库 + M2 四路解析 + clean + M3 chunk + index 双写 + **M4 检索核心 + Phase 2a-g（生成溯源/grep/eval 门禁/SSE 流式/p95 并行/TEI 优化/HyDE/golden 骨架）+ M5 前置 R1/R2/R6 安全修复**（retrieval + authz + gen + eval + index，537 单测为 §5.23 时点基线，§5.24/§5.25 后增至 569，见对应章节）；全量索引 260,972 对账一致；retrieve() 三路并行 + rerank 批并发 + HyDE 二次检索 + grep 第三路召回 + /chat 非流式 + /chat/stream 流式 + eval 门禁 + p95 压测；AclChecker LRU + refresh_acl_one 派生 + load_user prod 降级；自审历轮循环收敛；下一步 M5 主体/M4 价值验收 |
 
 ---
 

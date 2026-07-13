@@ -32,7 +32,7 @@ class VectorRow:
 
 
 class VectorStore(Protocol):
-    def ensure_collection(self) -> None: ...
+    def ensure_collection(self, load: bool = True) -> None: ...
     def upsert(self, rows: list[VectorRow]) -> None: ...
     def delete_by_doc(self, doc_id: str) -> None: ...
     def count(self) -> int: ...
@@ -91,7 +91,28 @@ class MilvusVectorStore:
         if not connections.has_connection("default"):
             connections.connect("default", host=self._host, port=str(self._port))
 
-    def ensure_collection(self) -> None:
+    def drop_collection(self) -> None:
+        """drop collection（重建用，幂等：不存在则无操作）。
+
+        用于 _milvus_rebuild 的干净重建——先 drop 再 ensure_collection，避免空 collection
+        的 schema/索引残留。不影响 ES/PG（Milvus 独立存储）。
+        """
+        from pymilvus import utility
+
+        self._connect()
+        if utility.has_collection(self._name):
+            utility.drop_collection(self._name)
+            self._collection = None
+            logger.info("Milvus collection %s 已 drop（重建前清理）", self._name)
+
+    def ensure_collection(self, load: bool = True) -> None:
+        """确保 collection 存在（不存在则建 + 建索引）。
+
+        load=True（默认，检索路用）：load 进内存供 search/query。
+        load=False（重建/纯写入路用）：**不 load**——upsert/insert 无需 collection load，
+        而 load 一个 segment/索引不一致的 collection 会永久卡在 "Loading 50%"（2026-07-13
+        实测：Docker 重启丢数据后 load() 死等）。重建只 upsert，跳过 load 规避此坑。
+        """
         from pymilvus import (
             Collection,
             CollectionSchema,
@@ -103,7 +124,8 @@ class MilvusVectorStore:
         self._connect()
         if utility.has_collection(self._name):
             self._collection = Collection(self._name)
-            self._collection.load()
+            if load:
+                self._collection.load()
             return
 
         fields = [
@@ -130,7 +152,8 @@ class MilvusVectorStore:
                 "sparse",
                 {"index_type": "SPARSE_INVERTED_INDEX", "metric_type": "IP"},
             )
-        coll.load()
+        if load:
+            coll.load()
         self._collection = coll
         logger.info(
             "Milvus collection %s 已创建（dim=%d sparse=%s）", self._name, self._dim, self._sparse
@@ -226,9 +249,20 @@ class InMemoryVectorStore:
     def __init__(self) -> None:
         self._rows: dict[str, VectorRow] = {}
         self.ensured = False
+        self.dropped = False  # 测试断言用：drop_collection 是否被调
 
-    def ensure_collection(self) -> None:
+    def ensure_collection(self, load: bool = True) -> None:
         self.ensured = True
+
+    def drop_collection(self) -> None:
+        """镜像 MilvusVectorStore.drop_collection（重建用，幂等）。"""
+        self._rows = {}
+        self.ensured = False
+        self.dropped = True
+
+    def flush(self) -> None:
+        """Milvus 的 flush 在内存替身上无操作（数据已在 dict 里）。"""
+        pass
 
     def upsert(self, rows: list[VectorRow]) -> None:
         for r in rows:

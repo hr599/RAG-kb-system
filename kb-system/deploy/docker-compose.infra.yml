@@ -108,6 +108,11 @@ services:
       MINIO_ADDRESS: minio:9000
       MINIO_BUCKET_NAME: milvus-bucket
       MINIO_ROOT_PATH: files
+      # DataCoord GC 调紧（2026-07-13）：默认 dropTolerance≈3h/interval=1h，反复 drop/重灌
+      # 会在 /var/lib/milvus/data 堆大量陈旧段撑爆磁盘。调到分钟级，dropped 段很快回收。
+      DATACOORD_GC_INTERVAL: "60"
+      DATACOORD_GC_MISSINGTOLERANCE: "60"
+      DATACOORD_GC_DROPTOLERANCE: "60"
     ports:
       - "19530:19530"   # gRPC
       - "9091:9091"     # metrics / health

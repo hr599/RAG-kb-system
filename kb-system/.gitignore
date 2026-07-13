@@ -68,3 +68,7 @@ deploy/models/
 # ── 日志 ───────────────────────────────────────────────────────
 *.log
 logs/
+
+# Milvus 重建运行时产物（§5.26）
+.milvus_rebuild.ckpt
+_rebuild*.log

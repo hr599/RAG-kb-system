@@ -37,7 +37,8 @@ class TEIReranker:
         import httpx
 
         if self._client is None:
-            self._client = httpx.Client(timeout=self._timeout)
+            # trust_env=False：连 localhost 的 TEI 不走系统代理（同 embedder，2026-07-12 踩坑）
+            self._client = httpx.Client(timeout=self._timeout, trust_env=False)
         return self._client
 
     @classmethod

@@ -234,6 +234,13 @@ def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
             n_candidates=result.n_candidates,
             n_acl_filtered=result.n_acl_filtered,
         )
+    except _PROGRAMMING_BUG_EXC:
+        # 审视对称性（独立核验发现）：与 _run_chat / _stream_chat 一致——编程 bug
+        # （ValueError/AttributeError 等）冒泡成 500，不被吞成假拒答。当前 _run_retrieve
+        # 无宽 except，ValueError 本就自然冒泡（行为等价）；补此分支使三端点结构对称，
+        # 并防未来有人加 except Exception 降级时误吞编程 bug（如 prod 下 load_user 抛
+        # ValueError、core.py 的 UUID(c) 脏数据）。检索端点不降级为拒答文案（与 /chat 不同）。
+        raise
     finally:
         session.close()
 
@@ -362,6 +369,7 @@ def _run_chat(req: ChatRequest) -> ChatResponse:
     from gen.refusal import RETRIEVAL_UNAVAILABLE
 
     log = logging.getLogger(__name__)
+    _components.ensure()
     session = _components.session_local()
     try:
         try:

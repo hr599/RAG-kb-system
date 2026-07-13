@@ -49,7 +49,7 @@ class LiteLLMGenerator:
         master_key: str,
         *,
         model: str = "chat-main",
-        max_tokens: int = 1024,
+        max_tokens: int = 4096,
         timeout: float = 60.0,
     ) -> None:
         self._base = base_url.rstrip("/")
@@ -64,7 +64,8 @@ class LiteLLMGenerator:
         import httpx
 
         if self._client is None:
-            self._client = httpx.Client(timeout=self._timeout)
+            # trust_env=False：连 localhost 的 LiteLLM 不走系统代理（同 embedder/reranker，2026-07-12 踩坑）
+            self._client = httpx.Client(timeout=self._timeout, trust_env=False)
         return self._client
 
     def _ac(self):  # type: ignore[no-untyped-def]
@@ -72,7 +73,8 @@ class LiteLLMGenerator:
         import httpx
 
         if self._aclient is None:
-            self._aclient = httpx.AsyncClient(timeout=self._timeout)
+            # trust_env=False：同 _c()，localhost 不走系统代理
+            self._aclient = httpx.AsyncClient(timeout=self._timeout, trust_env=False)
         return self._aclient
 
     @classmethod
@@ -88,7 +90,9 @@ class LiteLLMGenerator:
 
         GLM 系列 max_tokens 需较大（≥512，progress M0 踩坑）。GLM-5.2 是推理模型，
         小 max_tokens 时 token 全花在 reasoning 上正文为空——此处防御（审视 S2）。
-        默认 1024，可经 settings.gen_max_tokens 或构造参数调参（审视 rev1）。
+        默认 4096（真跑实测：1024 时 reasoning 耗尽 token 致 content="" → GeneratorError
+        降级拒答；4096 时 reasoning + 正文均在预算内），可经 settings.gen_max_tokens
+        或构造参数调参（审视 rev1）。
         """
         payload = {
             "model": self._model,

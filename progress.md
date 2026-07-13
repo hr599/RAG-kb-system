@@ -1268,6 +1268,32 @@ ruff check 全过；**`uv run pytest` = 569 passed**（基线 550 + 阶段二新
 
 ---
 
+## §5.27 真跑硬化：GLM max_tokens / localhost 代理 / _run_chat ensure 缺失 / setuptools pin（2026-07-13）
+
+§5.26 Milvus 重建后端到端真跑 /chat 与检索链路，暴露一批环境/边界坑，本轮定位并修复。均为真跑证据驱动，非推测。
+
+| # | 问题 | 根因 | 处置 |
+|---|---|---|---|
+| A | `/chat` 真跑必拒答（content=""→GeneratorError 降级） | GLM-5.2 是推理模型，`max_tokens=1024` 时 token 被 reasoning 阶段耗尽，正文为空 | `gen_max_tokens` 默认 **1024→4096**（`ingest/config.py` + `gen/client.py` 构造默认 + `gen/_stream_probe.py` 两处探针 + `test_gen_client.py` 断言）。4096 实测 reasoning+正文均在预算内 |
+| B | 连 localhost 的 TEI/LiteLLM 客户端 **ConnectError WinError 10061** | Windows 系统代理/VPN 拦截 localhost 连接 | 三处 httpx client 加 `trust_env=False`（`index/embedder.py` 同步 / `retrieval/rerank.py` 同步 / `gen/client.py` 同步+异步）。内部服务名端点本不应走企业出口代理，出口审计在 LiteLLM 代理层，无合规隐患 |
+| C | **真 bug**：新进程首个 `/chat` 请求 AttributeError 500 | `_run_chat` 直接用 `session_local()`，未先 `_components.ensure()`；其余 3 端点（`_run_retrieve`/`_retrieve_for_chat`/`_stream_chat`）都有。现有测试全用 `_FakeComponents` 替身预设属性，故未暴露 | `_run_chat` 补 `_components.ensure()`（session_local 使用前）+ 回归测试 `test_run_chat_calls_ensure`（spy + 短路 `_retrieve_for_chat` 使计数只反映自身，撤销修复即变红） |
+| D | 三端点异常处理结构不对称 | `_run_retrieve` 只有 try/finally，无 `except _PROGRAMMING_BUG_EXC: raise`（当前无宽 except，ValueError 本就自然冒泡，行为等价） | 补对称分支（前瞻护栏：防未来有人加 `except Exception` 降级时误吞编程 bug）+ 回归测试 `test_retrieve_value_error_not_swallowed` |
+| E | `import pymilvus` 运行时 `ModuleNotFoundError: pkg_resources` | pymilvus 2.4.x 运行时 import `pkg_resources`，setuptools 82+（2026-02）已移除；升 2.5+ 又撞 `<2.5`（须匹配 Milvus v2.4 服务端） | `pyproject.toml` pin `setuptools>=80,<82` + `uv.lock` 同步（实解析 80.10.2）。待 pymilvus 2.4 出修复版解除 |
+
+### 自审：独立 review 子 agent 一轮
+
+派 Explore 子 agent 独立核验（§3 协议）。结论 **无 blocking**，1 🟡：`gen/_stream_probe.py` 模式 1（裸 SSE 探针，line 55）漏改仍 1024，与 A 声明范围不符且可能误导 reasoning 时序诊断 → 已改 4096（§2.1 小改档三问自审收敛，该改动是模式 2 已审同构常量）。2 条存疑/说明（D 测试撤销不变红=前瞻护栏符合设计意图；setuptools 注释"保留81.x"与实锁 80.10.2 措辞略出入）均不阻塞。
+
+### 最终验证
+
+ruff check 全过；**`uv run pytest` = 584 passed**（569 基线 + 本轮 test_run_chat_calls_ensure / test_retrieve_value_error_not_swallowed 等）。`_`-前缀诊断脚本的既有 format 缺口（HEAD 已存在，CI 容忍）不在本批范围，未动。
+
+**未做（边界）**：`/chat` 端仍保守 `use_hyde=False`（HyDE 触发额外 LLM 调用，仅 eval A/B 走）；HyDE 语义 A/B、300 golden 人工标注、Milvus ef 真跑调优仍属 M4 剩余价值验收，见 §5.25。
+
+**下一步**：M5 安全验收主体（撤销传播完整链路 / PII / 注入纵深六项 / 审计 6 类 action）。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成

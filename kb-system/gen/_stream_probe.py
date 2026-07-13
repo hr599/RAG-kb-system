@@ -52,7 +52,7 @@ async def raw_sse_dump(base_url: str, api_key: str, model: str) -> None:
     print(f"问句: {_PROBE_QUERY}")
     print("=" * 70)
 
-    payload = {"model": model, "messages": _PROMPT_MESSAGES, "max_tokens": 1024, "stream": True}
+    payload = {"model": model, "messages": _PROMPT_MESSAGES, "max_tokens": 4096, "stream": True}
     headers = {"Authorization": f"Bearer {api_key}"}
 
     t0 = time.perf_counter()
@@ -158,7 +158,7 @@ async def via_generate_stream(base_url: str, api_key: str) -> None:
     print("模式 2：经 generate_stream（验丢弃 reasoning，只 yield 正文 content）")
     print("=" * 70)
 
-    gen = LiteLLMGenerator(base_url, api_key, model="chat-main", max_tokens=1024)
+    gen = LiteLLMGenerator(base_url, api_key, model="chat-main", max_tokens=4096)
     messages = [
         Message(role="system", content="你是计算助手。简要回答。"),
         Message(role="user", content=_PROBE_QUERY),

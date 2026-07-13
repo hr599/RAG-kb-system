@@ -21,6 +21,12 @@ dependencies = [
     "minio>=7.2",
     # 客户端大版本须与部署服务端匹配：Milvus v2.4 → pymilvus 2.4.x；ES 8.14 → es-py 8.x
     "pymilvus>=2.4,<2.5",
+    # pymilvus 2.4.x 运行时 import pkg_resources（__init__ → client → pkg_resources），
+    # 但 setuptools 82+（2026-02）移除了 pkg_resources（81.x 仍含）。pymilvus 官方在
+    # issue #2724 迁移到 importlib.metadata，2.4 系列未修；升级到 2.5+ 又撞 <2.5（须匹配
+    # Milvus v2.4 服务端）。故 pin setuptools<82（保留 81.x，排除 82+ 移除 pkg_resources 的版本）
+    # 作为短期兼容修复，待 pymilvus 2.4 出修复版或迁移到不依赖 pkg_resources 的版本后解除。
+    "setuptools>=80,<82",
     "elasticsearch>=8.14,<9",
     "litellm>=1.40",
     "httpx>=0.27",

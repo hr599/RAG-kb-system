@@ -391,6 +391,103 @@ def test_chat_retrieve_value_error_not_swallowed(monkeypatch) -> None:
         main_mod._run_chat(req)
 
 
+# ── /retrieve 端点异常处理对称性（独立核验发现：_run_retrieve 缺 _PROGRAMMING_BUG_EXC re-raise）──
+
+
+def test_retrieve_value_error_not_swallowed(monkeypatch) -> None:
+    """/retrieve 端点内 ValueError 应冒泡成 500，不被吞（对称 /chat 的 F5 护栏）。
+
+    独立核验发现：_run_chat 与 _stream_chat 都有 `except _PROGRAMMING_BUG_EXC: raise`
+    显式 re-raise，但 _run_retrieve 只有 try/finally 无 except 分支。当前因无宽 except，
+    ValueError（如 prod 下 load_user 抛、core.py 的 UUID(c) 脏数据）本就自然冒泡，
+    行为等价。本测试是回归护栏——确保补对称分支后仍冒泡，且防未来有人给 _run_retrieve
+    加 `except Exception` 降级时误吞编程 bug（变红）。
+    """
+
+    class _FakeSession:
+        def close(self):  # type: ignore[no-untyped-def]
+            pass
+
+    class _FakeComponents:
+        def __init__(self) -> None:
+            self.cfg = RetrieveConfig()
+            self.session_local = lambda: _FakeSession()
+            self.storage = None
+            self.embedder = None
+            self.vector_store = None
+            self.fulltext_store = None
+            self.reranker = None
+            self.checker = None
+
+        def ensure(self):  # type: ignore[no-untyped-def]
+            pass
+
+    import retrieval.main as main_mod
+    from retrieval.core import RetrieveConfig
+    from retrieval.main import RetrieveRequest
+
+    monkeypatch.setattr(main_mod, "_components", _FakeComponents())
+    # retrieve 抛 ValueError（编程 bug）——应冒泡，不被吞
+    monkeypatch.setattr(
+        "retrieval.core.retrieve",
+        lambda **kw: (_ for _ in ()).throw(ValueError("badly formed UUID")),
+    )
+    monkeypatch.setattr("authz.core.load_user", lambda session, uid: object())  # type: ignore
+
+    req = RetrieveRequest(query="测试", user_id="u1")
+    with pytest.raises(ValueError):
+        main_mod._run_retrieve(req)
+
+
+# ── bug 修复：_run_chat 缺 _components.ensure()（其余 3 端点都有）──
+
+
+def test_run_chat_calls_ensure(monkeypatch) -> None:
+    """_run_chat 必须先调 _components.ensure() 再用 session_local（真跑发现的 bug）。
+
+    真跑发现：_run_retrieve / _retrieve_for_chat / _stream_chat 都调了 _components.ensure()，
+    唯独 _run_chat 直接用 session_local()。新进程首次打 /chat 时 _components 未 ensure
+    （session_local 等属性未懒加载）→ AttributeError 500。现有测试全用 _FakeComponents
+    替身（预设所有属性）故未暴露。
+
+    本测试用 spy + monkeypatch _retrieve_for_chat（短路掉它内部的 ensure，使 ensure
+    计数只反映 _run_chat 自身的调用）。撤销补丁 → ensure 计数=0 → 测试变红。
+    """
+
+    class _FakeSession:
+        def close(self):  # type: ignore[no-untyped-def]
+            pass
+
+    ensure_called = {"n": 0}
+
+    class _SpyComponents:
+        def __init__(self) -> None:
+            self.generator = FakeGenerator()
+            self.nli_judge = None
+            self.session_local = lambda: _FakeSession()
+
+        def ensure(self):  # type: ignore[no-untyped-def]
+            ensure_called["n"] += 1
+
+    import retrieval.main as main_mod
+    from retrieval.main import ChatRequest
+
+    monkeypatch.setattr(main_mod, "_components", _SpyComponents())
+    # 短路 _retrieve_for_chat：直接返回 refused（绕过它内部的 ensure + 属性访问），
+    # 使 ensure 计数只反映 _run_chat 自身调用
+    monkeypatch.setattr(
+        main_mod,
+        "_retrieve_for_chat",
+        lambda req, session: RetrieveResult(hits=[], refused=True, n_candidates=0),
+    )
+
+    req = ChatRequest(query="测试", user_id="u1")
+    main_mod._run_chat(req)
+    assert ensure_called["n"] >= 1, (
+        "_run_chat 必须调用 _components.ensure()（否则首请求 AttributeError）"
+    )
+
+
 # ── 第三轮审视 F1：denied_reason 区分拒答来源 ──
 
 

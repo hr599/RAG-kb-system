@@ -1488,6 +1488,30 @@ Tier 2 + /chat 拒答）到此收官。
 
 ---
 
+## §5.32 现场演示就绪：一键演示脚本 `eval/_demo.py`（2026-07-13）
+
+确认当前系统可对外演示（后端 API，无独立前端 GUI；演示经 FastAPI `/docs` Swagger UI 或脚本）。
+新增 `eval/_demo.py`：打运行中的 retrieval 服务（`uvicorn retrieval.main:app`，需 8 服务栈在线），
+用 httpx 发 JSON（避开 Windows curl 中文编码坑），串起 5 个场景输出格式化讲解流。**5 场景全部现场跑通**：
+
+| 场景 | 演示点 | 实测 |
+|---|---|---|
+| ① 规模概览 | 260,972 chunk 双索引 / 4 类语料 | /health |
+| ② 可答问题 `/chat` | 混合检索 → **编号引用溯源** | 晶科能源答案含 [1][4][5]、组件出货 300GW、句级"无法确认"降级（反幻觉细粒度生效） |
+| ③ 拒答陷阱 `/chat` | 库中无答案 → **拒答不幻觉** | 虚构公司 → "未包含相关信息"、0 引用 |
+| ④ **ACL 越权隔离** `/retrieve` | 安全红线2 | 同一财务查询：u_rd(研发) **0 命中/过滤 100 条**、u_finance_mgr(财务) 5 命中 |
+| ⑤ grep 精确串 `/retrieve` | 编号/标识符确定性命中 | u_rd 查 "BERT" → 5 命中 |
+
+**演示入口**：① 浏览器 `http://localhost:8000/docs`（Swagger UI 可交互点 /chat /retrieve）；
+② `source .env.hostrun && uv run uvicorn retrieval.main:app --port 8000` 起服务后 `python -m eval._demo`。
+
+**演示注意**：种子 `u_admin` 仅 `grp_admin`、**不跨组访问语料**（非超级用户）——演示用**部门用户**
+（u_finance_mgr/u_rd 等）查对应来源；grep BERT 用 u_rd（arxiv）。这是 ACL 设计使然，非缺陷。
+
+**下一步**：M5 安全验收主体。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成

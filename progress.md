@@ -1436,6 +1436,58 @@ ruff 全过；`uv run pytest` = **613 passed**（605 + LLM 步纯函数/编排 8
 
 ---
 
+## §5.31 /chat 级拒答 eval harness + refusal-trap 人工抽查（2026-07-13）
+
+§5.30 发现 run_eval 的 refusal_accuracy 只测**检索层** `retrieve().refused`（0.2667），漏掉**生成层**拒答
+（GLM 按 SYSTEM_PROMPT 规则4 吐"根据检索结果无法回答该问题"时 `ChatResponse.denied` 仍 False）。本轮
+补 `eval/_refusal_probe.py`：跑**完整 /chat**（retrieve → `_chat_core`，用 chat-main=GLM-5.2 生产生成模型，
+复用 `_chat_core` 单一真相源），把"真拒答"判为 `denied=True` **或** answer 命中强拒答话术；产**审查表**
+（每条 denied/是否拒答/引用数/answer 片段），一举两用：算 DoD 数 + 供人工抽查。
+
+### DoD 结果：拒答正确率 = 100%（30/30）✓（≥0.90）
+
+| 分层 | 值 | 含义 |
+|---|---|---|
+| **refusal_accuracy** | **1.0（30/30）** | 端到端真拒答正确率，**DoD ≥0.90 达标** |
+| denied_flag_rate | 0.2667 | 检索层拒（= run_eval 之前测到的 0.27） |
+| gen_phrase_rate | 0.7333 | **生成层拒**（GLM 按"无来源不陈述"prompt 正确拒答）——检索层指标漏掉的这 73% 正是低估根源 |
+| n_error / service_degraded | 0 / 0 | 无跑挂、无服务降级混入 |
+
+**关键结论**：检索层拒答率（0.27）严重低估真实能力；生成层（GLM-5.2 + 引用/拒答 prompt）补上 73%，
+端到端 100%。**度量必须在 /chat 生成层，而非检索层**。
+
+### 人工抽查（审查表）
+
+30 条 refusal-trap **全部有效**（虚构公司 华夏科技/宏图创新/银河科技集团、伪错误码 0x00000000A、
+伪 arXiv 编号 99999999、伪标准号——库里确实无答案，无真名混入）；30 条**全部正确拒答**，GLM 还给理由
+（"检索到的文档中未包含'华夏科技股份公司'的相关信息"）。`needs_review` 抽查通过。
+
+### 自审：独立 Explore 子 agent 一轮 + 据 real-run 证据的一处分歧
+
+**无 blocking**，3🟡全修：① `cfg.use_grep` 偏离生产（RetrieveConfig 默认 off vs 生产/run_eval 的 auto）
+→ 设 `use_grep="auto"`；② 逐条无异常兜底（单条挂丢整批）→ per-trap try/except 记 error 行 + continue，
+summarize 排除 error 出分母 + 单列 service_degraded；③ 话术假阳（弱子串 + 服务降级计入）→ 收紧为**强话术**。
+**分歧（§3.4）**：reviewer 建议加"无引用（n_citations==0）"必要条件防假阳，但 real-run **ref-0017** 证明
+**拒答可带引用**（GLM 引用它检查过的 chunk 说"这里没有"）——无引用护栏会把这类正确拒答误判为假阴
+（首版加护栏后 30/30→29/30 即此）。故据证据偏离：改用**强拒答话术**（"无法回答/无法确认/没有关于"等，
+只在拒绝语境出现、substantive 编造答案几乎不含）实现假阳防护，`n_citations` 仍记入审查表供人工看但不参与
+分类。最终重跑 30/30、0 假阴。
+
+### 验证
+
+ruff 全过；`uv run pytest` = **621 passed**（618 + refusal_probe 纯函数 3 增补）。
+
+### 未做（边界）
+
+- 强话术仍是启发式（GLM 措辞变体可能逃逸）——配合审查表人工兜底，非 LLM-judge 级精确。
+- refusal-trap 30 条为本轮挖掘集，非设计 §8.1 的完整拒答陷阱集扩展；语义型 recall（0.67）改进（查询理解/
+  HyDE）属检索侧后续。
+
+**下一步**：M5 安全验收主体（撤销传播 / PII / 注入纵深六项 / 审计 6 类 action）。M4 价值验收（Tier 1 +
+Tier 2 + /chat 拒答）到此收官。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成

@@ -97,6 +97,56 @@ def test_compute_metrics_multi_query_aggregation() -> None:
     assert m["n"] == 2
 
 
+def test_compute_metrics_empty_chunk_gold_not_counted_as_miss() -> None:
+    """§5.29 审视 B1：navigation 型（gold_chunk_ids=[]）不应被当 chunk recall=0 拉低门禁。
+
+    空 chunk gold = 该粒度 N/A（标准 IR 实践），只参与 doc 粒度。否则混入主集喂 run_eval
+    会机械压低 chunk 均值，与检索质量无关地恒挂门禁（本 bug 的修复回归护栏）。
+    """
+    golden = [
+        # navigation：只有 doc gold，chunk gold 空
+        {"qid": "nav1", "query": "标题", "gold_doc_ids": ["dA"], "gold_chunk_ids": []},
+        # information：doc + chunk gold 都有，且都命中
+        {"qid": "inf1", "query": "句子", "gold_doc_ids": ["dB"], "gold_chunk_ids": ["c2"]},
+    ]
+    per_query_hits = [
+        [_MockHit("c1", "dA")],  # nav：doc dA 命中（chunk 不参与）
+        [_MockHit("c2", "dB")],  # info：doc+chunk 都命中
+    ]
+    m = compute_metrics(golden, per_query_hits, k=10)
+    # doc 粒度：两行都有 doc gold，都命中 → 1.0（n_doc=2）
+    assert m["recall@10_doc"] == 1.0
+    assert m["n_doc"] == 2
+    # chunk 粒度：只 inf1 参与（nav 空 chunk gold 被跳过），命中 → 1.0 而非 0.5（n_chunk=1）
+    assert m["recall@10_chunk"] == 1.0
+    assert m["mrr_chunk"] == 1.0
+    assert m["n_chunk"] == 1
+    assert m["n"] == 2  # 总行数仍是 2
+
+
+def test_compute_metrics_omits_chunk_keys_when_no_chunk_gold() -> None:
+    """§5.29 二轮审视：某粒度无任何 gold 行 → 省略该粒度键（走门禁 N/A），不发 mean([])=0.0。
+
+    纯 navigation 文件（全部 gold_chunk_ids=[]）时 chunk 三键应缺失，evaluate_gates 据缺键
+    判 N/A 而非把 0.0 当真值硬挂 recall@10_chunk 门禁。
+    """
+    golden = [
+        {"qid": "nav1", "query": "标题A", "gold_doc_ids": ["dA"], "gold_chunk_ids": []},
+        {"qid": "nav2", "query": "标题B", "gold_doc_ids": ["dB"], "gold_chunk_ids": []},
+    ]
+    per_query_hits = [[_MockHit("c1", "dA")], [_MockHit("c2", "dB")]]
+    m = compute_metrics(golden, per_query_hits, k=10)
+    assert m["n_chunk"] == 0
+    assert m["recall@10_doc"] == 1.0  # doc 粒度正常
+    # chunk 三键缺失（N/A），不发 0.0
+    assert "recall@10_chunk" not in m
+    assert "mrr_chunk" not in m
+    assert "ndcg@10_chunk" not in m
+    # 门禁据缺键判 N/A：chunk 门禁被跳过，doc 无门禁 → overall 走 n_evaluated==0 兜底
+    gate = evaluate_gates(m)
+    assert gate.get("recall@10_chunk_passed") is None  # N/A 非 False
+
+
 def test_smoke_no_duplicate_queries() -> None:
     """A3：已提交 smoke 集不得有重复 query（避免歧义虚高）。
 

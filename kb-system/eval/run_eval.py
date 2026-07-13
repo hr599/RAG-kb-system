@@ -103,26 +103,38 @@ def compute_metrics(
         per_query_hits: 每条 golden 对应的 retrieve().hits 列表（同序）。
         k: recall@k / nDCG@k 的 k。
     """
+    # 按粒度分别收集：某粒度 gold 为空的行不参与该粒度指标（N/A，非 miss）。
+    # 关键（§5.29 审视 B1）：navigation 型 golden 只有 gold_doc_ids、gold_chunk_ids=[]，
+    # 若把空 gold 当 recall=0 计入 chunk 均值 → 机械压低 chunk 门禁（与检索质量无关）。
+    # 标准 IR 实践：无该粒度判定的查询跳过。doc/chunk 各自只统计有对应 gold 的行。
     gold_docs: list[list[str]] = []
-    gold_chunks: list[list[str]] = []
     ranked_docs_list: list[list[str]] = []
+    gold_chunks: list[list[str]] = []
     ranked_chunks_list: list[list[str]] = []
     for qa, hits in zip(golden, per_query_hits, strict=True):
-        gold_docs.append(qa.get("gold_doc_ids", []))
-        gold_chunks.append(qa.get("gold_chunk_ids", []))
         rd, rc = _ranked_from_hits(hits)
-        ranked_docs_list.append(rd)
-        ranked_chunks_list.append(rc)
+        if qa.get("gold_doc_ids"):
+            gold_docs.append(qa["gold_doc_ids"])
+            ranked_docs_list.append(rd)
+        if qa.get("gold_chunk_ids"):
+            gold_chunks.append(qa["gold_chunk_ids"])
+            ranked_chunks_list.append(rc)
 
-    return {
-        f"recall@{k}_doc": round(mean_recall_at_k(gold_docs, ranked_docs_list, k), 4),
-        f"recall@{k}_chunk": round(mean_recall_at_k(gold_chunks, ranked_chunks_list, k), 4),
-        "mrr_doc": round(mrr(gold_docs, ranked_docs_list), 4),
-        "mrr_chunk": round(mrr(gold_chunks, ranked_chunks_list), 4),
-        f"ndcg@{k}_doc": round(mean_ndcg_at_k(gold_docs, ranked_docs_list, k), 4),
-        f"ndcg@{k}_chunk": round(mean_ndcg_at_k(gold_chunks, ranked_chunks_list, k), 4),
-        "n": len(golden),
-    }
+    # 聚合级也贯彻"空 gold=N/A"（§5.29 二轮审视）：某粒度无任何 gold 行（如纯 navigation 文件
+    # 的 chunk 粒度）时省略该粒度键，让 evaluate_gates 走缺键=N/A 路径，而非把 mean([])=0.0
+    # 当真值硬挂门禁（会误报 "recall@10_chunk=0.0 FAILED"）。
+    metrics: dict = {"n": len(golden), "n_doc": len(gold_docs), "n_chunk": len(gold_chunks)}
+    if gold_docs:
+        metrics[f"recall@{k}_doc"] = round(mean_recall_at_k(gold_docs, ranked_docs_list, k), 4)
+        metrics["mrr_doc"] = round(mrr(gold_docs, ranked_docs_list), 4)
+        metrics[f"ndcg@{k}_doc"] = round(mean_ndcg_at_k(gold_docs, ranked_docs_list, k), 4)
+    if gold_chunks:
+        metrics[f"recall@{k}_chunk"] = round(
+            mean_recall_at_k(gold_chunks, ranked_chunks_list, k), 4
+        )
+        metrics["mrr_chunk"] = round(mrr(gold_chunks, ranked_chunks_list), 4)
+        metrics[f"ndcg@{k}_chunk"] = round(mean_ndcg_at_k(gold_chunks, ranked_chunks_list, k), 4)
+    return metrics
 
 
 def compute_grep_accuracy(

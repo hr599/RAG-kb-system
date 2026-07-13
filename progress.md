@@ -1324,6 +1324,66 @@ ruff check 全过；**`uv run pytest` = 584 passed**（569 基线 + 本轮 test_
 
 ---
 
+## §5.29 M4 价值验收 Tier 2：抽取式语料挖掘 golden 主集（2026-07-13）
+
+Tier 1 后推进 golden 主集（recall/MRR 真门禁前提）。用户决策走**语料挖掘半自动**（非 RAGAS、非全人工）。
+新增 `eval/_mine_golden.py`：从已索引语料（PG 元数据 + MinIO chunk 文本）**确定性抽取** navigation/
+information/table 三类查询 + gold 标注（semantic 60 + refusal-trap 30 需 LLM，留后续 LLM 步）。
+
+### 核心设计：非循环 gold
+
+- **query 从已知 chunk 的文本抽取，gold = 该 chunk 的 doc_id/chunk_id**（抽取出处即 gold，独立于检索）。
+  **绝不按"检索能否命中"过滤 query**——那会使 recall 恒 ~100%（系统给自己判卷）。检索质量由 run_eval 独立度量。
+- 三类抽取（纯函数、可离线单测）：navigation=content.md 顶部最长 H1（distinctive，cninfo=公司全名/
+  arxiv=论文标题/office_synth=制度名；兜底首 chunk 行）；information=chunk 里优先「完整句」（源文以 `。`
+  结尾）中含数字的最长句段；table=table chunk 含数字最长行。
+- 索引口径（§7.5 R4）：gold 只引用 `is_current AND indexed_at IS NOT NULL AND NOT is_parent AND NOT
+  is_duplicate AND chunk_type != 'figure'` 的 chunk。确定性：`order_by(chunk_id)` + seeded shuffle。
+
+### 产出 + 真跑指标（280 条，栈在线真跑，0 超时）
+
+挖掘 **280 条**（navigation 89 / information 151 / table 40；cninfo 136/arxiv 60/github 60/office_synth 24）。
+`run_eval --golden main.jsonl` 真跑：
+
+| 指标 | 值 | 说明 |
+|---|---|---|
+| **recall@10_doc** | **0.8929** | 逼近门禁 0.90（差约 2 条，挖掘噪声内） |
+| **mrr_doc** | **0.7661** | ≥0.75 ✓ |
+| recall@10_chunk | **0.8482** | n_chunk=191（info+table） |
+| mrr_chunk | 0.642 | |
+| ndcg@10_chunk | 0.692 | |
+
+doc(0.89) > chunk(0.85) 的差距源于抽取式 golden 的固有性质：抽取句常在同文档多 chunk/parent 重复
+（样板），检索找对**文档**但未必那个**具体 chunk**。**doc 级 recall 是挖掘 golden 的合适主指标**。
+
+### 自审：两轮循环收敛（独立 Explore 子 agent）
+
+- **轮 1**：1🔴 + 4🟡。🔴 = **navigation 的 `gold_chunk_ids=[]` 机械压低 chunk 门禁**（`recall_at_k` 对
+  空 gold 返 0.0，90 nav 行把 chunk 均值拉到 ≤0.68，与检索质量无关地恒挂门禁——正是首轮真跑 chunk
+  recall 虚低 0.5786 的根因）。修：`compute_metrics` 改**按粒度分收集**（空 gold=该粒度 N/A 跳过，非 miss）
+  + 返回 n_doc/n_chunk。修后 chunk recall **0.5786→0.8482**（navigation 不再拉低）。🟡：`_indexable_by_source`
+  加 `order_by`（确定性）/ 复用 `_build_golden._SOURCE_RATIO`（防拷贝漂移）/ information 读 MinIO 加 per-doc
+  降级。
+- **轮 2**：确认轮 1 修复 2/3/4 正确无副作用；抓 1🟡遗留——"空 gold=N/A"只落行级未落**聚合级**：n_chunk==0
+  的纯 navigation 文件 `mean([])=0.0` 会被门禁当真值硬挂而非 N/A。修：`compute_metrics` n==0 时省略该粒度键
+  走 evaluate_gates 缺键=N/A 路径。补边界测试。**轮 2 后无新 🔴/🟡，收敛**。
+
+### 验证
+
+ruff 全过；`uv run pytest` = **605 passed**（584 基线 + mine 纯函数 19 + eval_run 回归 2）。
+
+### 未做（边界）
+
+- **semantic 60 + refusal-trap 30**（需 LLM 改写/造似真无 + 人工判真伪）——Tier 2 LLM 步，未做。
+- grep 专项仍是 §5.22 的 5 条真标注（未扩到 50）；表格/多跳专项未单独成集。
+- main.jsonl 未整体过 `--gate`（chunk 门禁 0.90 未达，属挖掘 golden chunk-gold 噪声 + 真实 chunk 召回
+  ~0.85；doc 级 0.89 逼近）；真门禁达标需更干净的 chunk gold（如 ES phrase 扩多 chunk gold）或人工精标。
+- navigation 拆独立文件 + doc 粒度门禁（轮 2 建议的 option-c）留后续。
+
+**下一步**：Tier 2 LLM 步（semantic/refusal）或直接进 M5 安全验收主体。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成

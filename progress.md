@@ -1384,6 +1384,58 @@ ruff 全过；`uv run pytest` = **605 passed**（584 基线 + mine 纯函数 19 
 
 ---
 
+## §5.30 M4 价值验收 Tier 2 LLM 步：semantic 60 + refusal-trap 30（2026-07-13）
+
+Tier 2 确定性核心（§5.29）后补齐需 LLM 的两类 golden。新增 `eval/_mine_golden_llm.py`：经 LiteLLM 调
+GLM（chat-cheap，更快）生成 semantic + refusal-trap，产出写独立文件 `eval/golden/main_llm.jsonl`（90 行）。
+
+### 两类生成 + 非循环
+
+- **semantic 60**：把 information 型 golden 的 query（真实陈述句）**改写**成用词不同、语义等价的问题
+  （测语义召回：BM25 应 miss、靠 dense）。**gold 继承自源 information 行**（doc/chunk 不变）→ 非循环。
+  词汇重合护栏：改写与原句字符 bigram Jaccard ≥0.5（没真换词）则重试至多 2 次，仍不达标跳过。
+- **refusal-trap 30**：GLM 造"看似合理、库里绝对无答案"的查询（虚构公司财务数字/不存在错误码标准号/
+  超域问题）。gold 空、`expected_denied=true`、`needs_review=true`（无法自动验真，**需人工抽查**）。
+  不按"检索是否拒答"过滤（否则拒答率恒 100%，同 §5.29 非循环原则）。按批轮换领域侧重 + 强化 prompt
+  避免宽泛 borderline（首版 GLM-4-Flash 跨批重复只出 15，加多样性 + 放宽 attempts 上限后补齐 30）。
+
+### 真跑指标（main_llm.jsonl，n=90）
+
+| 指标 | 值 | 解读 |
+|---|---|---|
+| **semantic recall@10_doc** | **0.6667** | 改写查询召回（60 条）。**远低于信息型 0.89**——低词汇重合下 BM25 失效、纯靠 dense，即"语义鸿沟"。量化了查询理解/HyDE 的价值空间 |
+| semantic mrr_doc | 0.5706 | |
+| semantic recall@10_chunk | 0.5667 | |
+| **refusal_accuracy** | **0.2667** | ⚠️ 这是**检索层** `retrieve().refused`（返回空候选），**非端到端 /chat 拒答**（生成层还有"无来源不陈述"+后校验+拒答文案）。虚构公司问题 dense 总能返回最近年报 chunk → 检索层很少判空。真 DoD 拒答率须 /chat 级 eval，run_eval 现测的是检索层，是已知口径局限 |
+
+**两个有价值的真实发现**：① semantic 0.67 vs 词汇 0.89 的差距是查询理解（rewrite/HyDE）的改进空间；
+② run_eval 的 refusal_accuracy 测的是检索层非生成层——要度量 DoD 的拒答正确率（≥0.90）需补 /chat 级 eval harness。
+
+### 自审：独立 Explore 子 agent 一轮
+
+**无 blocking**，1🟡：refusal dedup 单测假绿（n-cap 的 break 在去重检查前 → 撤销去重逻辑也不变红；
+生产去重逻辑本身正确）。修：重复项前置到填满 n 之前 + 断言两行互异（撤销去重变 [A,A] 红）。
+非循环性、schema 对齐 run_eval、异常降级、护栏逻辑经核验均正确。nit（改写 prompt 注入面=公开语料低风险 /
+_MIN_QUERY_LEN 6 vs 10）记录不改。
+
+### 验证
+
+ruff 全过；`uv run pytest` = **613 passed**（605 + LLM 步纯函数/编排 8）。
+
+### 未做（边界）
+
+- **refusal-trap 需人工抽查真伪**（needs_review=true）：虽已强化 prompt 用虚构实体，仍可能偶有真名/可
+  部分命中，须人工确认"库里确实无答案"后才可作正式拒答门禁。
+- **DoD 拒答正确率（≥0.90）需 /chat 级 eval**：run_eval 只测检索层 refused；生成层拒答（gen/refusal.py +
+  后校验）未纳入度量，属后续 eval harness 扩展。
+- semantic/refusal 是 LLM 产出**不可复现**（同 seed 源选择确定，改写文本随模型波动）。
+- 合并全量 golden（main 280 + main_llm 90 = 370）未整体过 `--gate`（semantic 硬 + chunk-gold 噪声 +
+  refusal 口径局限，门禁达标非本轮目标；各分项指标已真跑）。
+
+**下一步**：M5 安全验收主体（撤销传播 / PII / 注入纵深 / 审计），或补 /chat 级拒答 eval harness。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成

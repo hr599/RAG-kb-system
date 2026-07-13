@@ -1294,6 +1294,36 @@ ruff check 全过；**`uv run pytest` = 584 passed**（569 基线 + 本轮 test_
 
 ---
 
+## §5.28 M4 价值验收 Tier 1 真跑（2026-07-13）+ Docker 内存崩溃恢复
+
+栈在线（§5.26 重建后），推进 M4「价值验收」纯检索四项真跑（recall/MRR、grep 专项、Milvus ef 调优、p95 压测）。全部经真栈跑通，产出 M4 DoD 真证据。**均从宿主机跑，用 `.env.hostrun`（gitignore）覆盖 Docker 内部服务名为 localhost+映射端口**（pydantic env 优先级高于 .env 文件）。
+
+### 中途运维事件：内存打崩 Docker + 恢复（§5.26 E8 重演）
+
+首轮 smoke 跑到 22/24 时 **ES 间歇 `status:N/A duration:10.011s` 超时 → 最终容器停摆 + Docker 引擎 API 返 Internal Server Error**。根因确诊：RAGFlow 容器（这次又在跑，各含 2.6G ES）+ kb-system 挤爆 8GB WSL（宿主仅剩 2.3G 空闲）。恢复（用户授权驱动，按 runbook）：① 退 Docker Desktop 进程 + `wsl --shutdown` 释放 WSL VM（内存 2.3G→7.2G）；② 重启 Docker Desktop（触发「WSL distro terminated abruptly」弹窗，属 `wsl --shutdown` 的预期结果，点 Restart 恢复）；③ 引擎就绪后**立刻 `docker stop ragflow-server ragflow-es-01`** 防复发；④ 8 服务回 healthy。**关键验证：Docker 重启后 Milvus `PG=Milvus=260,972` 完好**——§5.26 的持久化加固（GC env + 数据落盘）生效，这次重启**没丢数据**（对比 §5.26 那次清零）。`AnalyticsEnabled:false`（E6 加固）仍在，重启未触发坏 socket。
+
+### Tier 1 四项真跑证据（RAGFlow 停用后，0 超时稳定跑完）
+
+| 项 | 命令 | 结果 | M4 DoD |
+|---|---|---|---|
+| **A recall/MRR** | `run_eval --smoke` | recall@10_doc **0.913** / mrr_doc 0.742 / recall@10_chunk 0.826 / ndcg_doc 0.781（n=23） | recall≥0.90 ✓；mrr 0.742 属 23 条 smoke sanity（非门禁），与丢数据前历史 0.92/0.72 一致 → **重建保住检索质量** |
+| **B grep 专项** | `run_eval --golden grep_smoke.jsonl` | **grep_accuracy 1.0（100%）** / recall@10_doc 0.933 / mrr 0.9（n=5） | ≥95% ✓（5 条真标注 grep 查询全精确命中） |
+| **C Milvus ef 调优** | `_milvus_tune_probe --smoke` | recall@10 在 ef_base 64/128/256/512 **完全持平 0.826**；p95 1291-1364ms | **甜区 ef_base=64**（召回已饱和，加大 ef 无收益）→ 验证 config 默认最优 |
+| **D p95 压测** | `load_test --concurrency 1,5,10,20 --reqs 30` | c=1 p95 320ms / c=5 710ms / c=10 **1005ms** / c=20 2141ms（0 失败） | 端到端 p95<1.5s **在并发 ≤10 成立**；c≈15 饱和；v2「50 并发<1.5s」需生产硬件（独立 TEI GPU），与私有化规划一致 |
+
+**口径诚实标注**：A/B 的 golden 是 smoke/grep_smoke 小集（sanity/专项），非 300 主集门禁；D 是宿主 uvicorn + 共享 CPU TEI 的易查询上界（脚本自标「非 DoD 达标证据」），生产 p95 待私有化硬件。真门禁仍待 Tier 2 的 300 golden。
+
+### 未做（边界）
+
+- **Tier 2：300 golden 主集**（recall/MRR 真门禁前提）——决策走「语料挖掘半自动」（仿 grep_smoke §5.22），进行中。
+- HyDE 语义 A/B 真跑（需语义型 golden + LiteLLM，属 Tier 1 之外的语义验证）。
+- Milvus 建索引参数（M/efConstruction）调优（需 drop+recreate+reindex，留后续）。
+- locust 峰值 2×10min（load_test 轻量版已给 p95 梯度，locust 峰值轨留生产硬件）。
+
+**下一步**：Tier 2 语料挖掘 300 golden → 真门禁 recall/MRR；之后 M5 安全验收主体。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成

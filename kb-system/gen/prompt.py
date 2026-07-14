@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from xml.sax.saxutils import escape as _xml_escape
 
+from gen.injection import sanitize_context
 from retrieval.types import RetrievedChunk
 
 # 系统提示：编号引用 + 无来源不陈述 + 检索不足时拒答 + 标签隔离声明
@@ -84,11 +85,12 @@ def build_prompt(query: str, hits: list[RetrievedChunk]) -> list[Message]:
     blocks: list[str] = []
     for idx, h in enumerate(ordered, 1):
         lines = [f'<document id="{idx}">']
-        # 去重：parent_text 非空且首次出现才展开
+        # 去重：parent_text 非空且首次出现才展开（dedup 键用原始 parent_text，语义不变）
+        # 项2（§6.3）：sanitize → escape（先剥隐藏字符/中和指令句，再转义），不重排不改编号
         if h.parent_text and h.parent_text not in seen_parents:
             seen_parents.add(h.parent_text)
-            lines.append(f"{_PARENT_PREFIX}{_escape(h.parent_text)}")
-        lines.append(_escape(h.text))
+            lines.append(f"{_PARENT_PREFIX}{_escape(sanitize_context(h.parent_text).text)}")
+        lines.append(_escape(sanitize_context(h.text).text))
         lines.append("</document>")
         blocks.append("\n".join(lines))
 

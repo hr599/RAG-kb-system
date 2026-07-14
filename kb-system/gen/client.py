@@ -49,7 +49,7 @@ class LiteLLMGenerator:
         master_key: str,
         *,
         model: str = "chat-main",
-        max_tokens: int = 4096,
+        max_tokens: int = 8192,
         timeout: float = 60.0,
     ) -> None:
         self._base = base_url.rstrip("/")
@@ -90,9 +90,8 @@ class LiteLLMGenerator:
 
         GLM 系列 max_tokens 需较大（≥512，progress M0 踩坑）。GLM-5.2 是推理模型，
         小 max_tokens 时 token 全花在 reasoning 上正文为空——此处防御（审视 S2）。
-        默认 4096（真跑实测：1024 时 reasoning 耗尽 token 致 content="" → GeneratorError
-        降级拒答；4096 时 reasoning + 正文均在预算内），可经 settings.gen_max_tokens
-        或构造参数调参（审视 rev1）。
+        默认 8192（真跑实测：1024 时 reasoning 耗尽致 content=""；4096 时长推理链会截断正文；
+        8192 给正文留足余量），可经 settings.gen_max_tokens 或构造参数调参（审视 rev1）。
         """
         payload = {
             "model": self._model,

@@ -30,6 +30,12 @@ GENERATION_UNAVAILABLE = "生成服务暂时不可用，无法给出回答。请
 # 检索服务不可用：检索基础设施失败（PG/Milvus/ES/TEI），降级拒答（审视 H1/F1）
 RETRIEVAL_UNAVAILABLE = "检索服务暂时不可用，无法给出回答。请稍后重试。"
 
+# 注入拦截（§6.3 项1）：query 命中注入攻击形态，入口拦截
+INJECTION_BLOCKED = "该请求包含可能试图操纵系统的指令，已被拦截。"
+
+# 输出审查拦截（§6.3 项6）：生成答案疑似泄漏系统提示 / 顺从注入，拦截不返回
+OUTPUT_BLOCKED = "生成的回答未通过安全审查，已被拦截。"
+
 
 def refusal_message(result: RetrieveResult) -> str:
     """依据检索结果的三信号生成分支拒答文案。
@@ -41,4 +47,10 @@ def refusal_message(result: RetrieveResult) -> str:
     return _NO_CONTENT_REFUSAL
 
 
-__all__ = ["GENERATION_UNAVAILABLE", "RETRIEVAL_UNAVAILABLE", "refusal_message"]
+__all__ = [
+    "GENERATION_UNAVAILABLE",
+    "INJECTION_BLOCKED",
+    "OUTPUT_BLOCKED",
+    "RETRIEVAL_UNAVAILABLE",
+    "refusal_message",
+]

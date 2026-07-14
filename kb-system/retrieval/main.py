@@ -25,6 +25,7 @@ from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.responses import StreamingResponse
 
@@ -32,6 +33,22 @@ app = FastAPI(
     title="kb-system retrieval",
     description="企业海量文档智能知识管理系统 —— 检索服务",
     version="0.1.0",
+)
+
+# CORS：解锁浏览器前端跨源调用（前端 dev server 与后端不同源）。
+# 开发期默认放开全部来源（RETRIEVAL_CORS_ORIGINS 逗号分隔可收紧，如 http://localhost:5173）。
+# 生产应收紧为具体前端域名；当前身份走 body 的 user_id、无 Cookie，故不开 allow_credentials。
+_cors_origins = [
+    o.strip()
+    for o in os.environ.get("RETRIEVAL_CORS_ORIGINS", "*").split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 _START_AT = time.time()
@@ -303,7 +320,7 @@ def _chat_core(result, query, generator, nli_judge) -> ChatResponse:  # type: ig
 
     from gen.client import Generator, GeneratorError
     from gen.prompt import build_prompt, order_hits
-    from gen.refusal import GENERATION_UNAVAILABLE, refusal_message
+    from gen.refusal import GENERATION_UNAVAILABLE, OUTPUT_BLOCKED, refusal_message
     from gen.verify import verify_answer
 
     log = logging.getLogger(__name__)
@@ -319,6 +336,15 @@ def _chat_core(result, query, generator, nli_judge) -> ChatResponse:  # type: ig
         gen: Generator = generator
         raw_answer = gen.generate(messages)
         verified = verify_answer(raw_answer, result.hits, nli_judge=nli_judge)
+        # §6.3 项6 输出审查：泄漏系统提示 / 顺从注入 → 拦截（不返回可疑答案、不泄漏命中）
+        from gen.injection import review_output
+
+        rv = review_output(verified.answer, query)
+        if rv.violation:
+            log.warning("项6 输出审查拦截：category=%s matched=%r", rv.category, rv.matched)
+            return ChatResponse(
+                answer=OUTPUT_BLOCKED, denied=True, denied_reason="output_blocked"
+            )
         return ChatResponse(
             answer=verified.answer,
             citations=[
@@ -407,6 +433,17 @@ def _run_chat(req: ChatRequest, client_ip: str | None = None) -> ChatResponse:
         )
         return resp
 
+    # §6.3 项1 输入检测：query 命中注入攻击形态 → 入口拦截（不进检索/生成），经 _audit 留痕
+    from gen.injection import detect_injection
+    from gen.refusal import INJECTION_BLOCKED
+
+    inj = detect_injection(req.query)
+    if inj.blocked:
+        log.info("项1 拦截注入 query：rule=%s", inj.rule_id)
+        return _audit(
+            ChatResponse(answer=INJECTION_BLOCKED, denied=True, denied_reason="injection_blocked")
+        )
+
     session = _components.session_local()
     try:
         try:
@@ -463,12 +500,28 @@ async def _stream_chat(req: ChatRequest) -> AsyncIterator[str]:
     import httpx
 
     from gen.client import GeneratorError
+    from gen.injection import detect_injection, review_output
     from gen.prompt import build_prompt, order_hits
-    from gen.refusal import refusal_message
+    from gen.refusal import INJECTION_BLOCKED, refusal_message
     from gen.verify import verify_answer
 
     log = logging.getLogger(__name__)
     _components.ensure()
+    # §6.3 项1：流式入口注入检测（stream 不经 _run_chat，须独立守卫 + 补审计留痕）
+    inj = detect_injection(req.query)
+    if inj.blocked:
+        from authz.audit import log_audit
+
+        log.info("项1 拦截注入 query（stream）：rule=%s", inj.rule_id)
+        log_audit(
+            _components.session_local,
+            user_id=req.user_id,
+            action="denied",
+            query_text=req.query,
+            denied=True,
+        )
+        yield _sse("refused", {"answer": INJECTION_BLOCKED, "denied_reason": "injection_blocked"})
+        return
     session = _components.session_local()
     # retrieve 段（线程池同步）——retrieve 完成后 session 即可关闭（generate/verify 不碰 PG）
     try:
@@ -505,6 +558,12 @@ async def _stream_chat(req: ChatRequest) -> AsyncIterator[str]:
 
     # done：整段校验（verify_answer 接收完整 answer，复用现有逻辑）
     raw_answer = "".join(collected)
+    # §6.3 项6 输出审查：token 已流出无法撤回（架构局限）——只能补发 error(blocked) 事件告警前端
+    rv = review_output(raw_answer, req.query)
+    if rv.violation:
+        log.warning("项6 输出审查拦截（stream 后置）：category=%s", rv.category)
+        yield _sse("error", {"reason": "output_blocked", "category": rv.category})
+        return
     verified = verify_answer(raw_answer, result.hits, nli_judge=_components.nli_judge)
     yield _sse(
         "done",

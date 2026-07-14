@@ -66,8 +66,9 @@ class Settings(BaseSettings):
     litellm_base_url: str = "http://litellm:4000"
     # 生成层 LLM max_tokens（审视 rev2：GLM-5.2 是推理模型，小 max_tokens 正文为空；
     # 真跑发现 1024 时 reasoning 耗尽 token 导致 content="" → GeneratorError 降级拒答。
-    # 默认 4096（实测够用：reasoning + 正文均在预算内），经环境变量 GEN_MAX_TOKENS 可调）
-    gen_max_tokens: int = 4096
+    # 4096 时长推理链会吃掉预算致正文被截断 → 提到 8192（reasoning 长时正文仍有余量），
+    # 经环境变量 GEN_MAX_TOKENS 可调）
+    gen_max_tokens: int = 8192
 
     # ── 应用 ────────────────────────────────────────────────────────
     app_env: str = "dev"

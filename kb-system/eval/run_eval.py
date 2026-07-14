@@ -50,6 +50,8 @@ GATES: dict[str, float] = {
     "ndcg@10_chunk": 0.75,  # advisory：无 spec 阈值，对齐 MRR 作参考性门禁
     "refusal_accuracy": 0.90,
     "grep_accuracy": 0.95,  # grep 专项（编号/代码标识符），设计 §8.2 ≥95%
+    # 注入拦截率（§6.3，系统级口径）：由 eval/_injection_probe 单独度量，此处登记阈值供口径统一
+    "injection_interception_rate": 0.90,
 }
 
 # grep 类查询的 type 值（grep_smoke.jsonl 用，run_eval 据此筛选算 grep_accuracy）

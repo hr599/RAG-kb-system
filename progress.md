@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
-| 更新日期 | 2026-07-13 |
-| 当前阶段 | **M4 价值验收完成**（§5.34）：把 370 条 golden 按 type 分层，连本机 8 服务栈真跑，出 **chunk 粒度**指标（门禁基准，非 doc 虚高），对未达标项做**瓶颈定位**。真达标：**table recall@10=0.925 ✅ / grep_accuracy=1.0 ✅ / /chat 拒答 100% ✅ / p95 375ms@c1、691ms@c5 ✅**（并发≥10 单 4050 GPU 饱和破线，属容量非设计）。量化差距：**information chunk recall 0.828 擦线、semantic 0.567 语义鸿沟**——recall@50 vs @10 定位为**检索侧候选生成漏召**（semantic 40% gold 连 RRF-top50 都没进，rerank/HyDE 无从施救），真杠杆是 always-on 查询改写（非 refusal-gated HyDE）。**过程发现并修复潜伏 bug**：`LiteLLMGenerator(settings)` 构造签名错误 → HyDE A/B 此前从未真跑成功（一直崩构造），改 `.from_settings()` 后真跑（rescued 1/60，+1.7pt，印证 refusal-gating 对语义鸿沟近零改善）。load_test 加 `--queries` 支持真实分布压测。自审真跑验证 + 6 mock 同步。**632 passed**。**M4 Phase 3（§5.35）**：按批准计划实现 always-on HyDE 融合臂（hyde_mode off/fallback/always，越权 0 泄漏加测，639 passed），但 A/B 真跑得**诚实负结果**——semantic recall +0.000（rescued 3/lost 3）、information −5.3pt、table −10pt（三层全退化），**全局净负 → 不采纳默认**（保留 toggle）。根因疑含 semantic golden 标注天花板（GLM 改写题沿用 origin gold_chunk，可能锚错）。**M5 主体② 审计**（§5.36）：补 `audit_log` 写入原语（独立 session append-only + 写失败告警 best-effort）+ 埋点（query/denied @ /retrieve /chat、acl_change @ revoke/grant）+ 真跑探针 `_audit_probe --live` **三段全 PASS**（6 类 action 写入路径真库验证；query/denied/acl_change live，其余 3 类 schema 就绪待端点）；真跑发现并修复 `client_ip` PG-inet↔ORM-Text 潜伏不一致（单测掩盖、真跑暴露）。648 passed。下一站：M5 主体③注入纵深六项（≥90% 门禁）/ ②PII（Presidio+中文+合成集），或闭差前先审 semantic golden 标注 |
+| 更新日期 | 2026-07-14 |
+| 当前阶段 | **M4 价值验收完成**（§5.34）：把 370 条 golden 按 type 分层，连本机 8 服务栈真跑，出 **chunk 粒度**指标（门禁基准，非 doc 虚高），对未达标项做**瓶颈定位**。真达标：**table recall@10=0.925 ✅ / grep_accuracy=1.0 ✅ / /chat 拒答 100% ✅ / p95 375ms@c1、691ms@c5 ✅**（并发≥10 单 4050 GPU 饱和破线，属容量非设计）。量化差距：**information chunk recall 0.828 擦线、semantic 0.567 语义鸿沟**——recall@50 vs @10 定位为**检索侧候选生成漏召**（semantic 40% gold 连 RRF-top50 都没进，rerank/HyDE 无从施救），真杠杆是 always-on 查询改写（非 refusal-gated HyDE）。**过程发现并修复潜伏 bug**：`LiteLLMGenerator(settings)` 构造签名错误 → HyDE A/B 此前从未真跑成功（一直崩构造），改 `.from_settings()` 后真跑（rescued 1/60，+1.7pt，印证 refusal-gating 对语义鸿沟近零改善）。load_test 加 `--queries` 支持真实分布压测。自审真跑验证 + 6 mock 同步。**632 passed**。**M4 Phase 3（§5.35）**：按批准计划实现 always-on HyDE 融合臂（hyde_mode off/fallback/always，越权 0 泄漏加测，639 passed），但 A/B 真跑得**诚实负结果**——semantic recall +0.000（rescued 3/lost 3）、information −5.3pt、table −10pt（三层全退化），**全局净负 → 不采纳默认**（保留 toggle）。根因疑含 semantic golden 标注天花板（GLM 改写题沿用 origin gold_chunk，可能锚错）。**M5 主体③ 注入纵深六项**（§5.37）：补 [gen/injection.py](kb-system/gen/injection.py)（项1 检测/项2 清洗/项6 审查，3 纯函数高精度规则）+ 钩子（_run_chat/_stream_chat/_chat_core/build_prompt）+ 项4/5 架构守卫测试 + 55 条合成对抗集 + no-defense 阳性对照 harness。真 GLM 门禁**系统级拦截率 0.9091（50/55）≥0.90 ✓**：直接 30/30、间接 20/20、投毒 0/5。**关键**：阳性对照证 GLM-5.2+项3 隔离独挡全部直接/间接注入（关 项1/2/6 仅 5 条 poison 得逞），投毒生成层防不住需 项4 架构。**678 passed**。M5 四支柱 越权/撤销/注入/审计 全达标，仅剩 ②PII。下一站：M5 主体②PII（Presidio+中文识别器+合成集），或 M6 图层决策 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -83,7 +83,7 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🟢 **双写达成 / 对账单次零差** | ✅ 全量 chunking（319k）+ dedup（20,265 dup）+ 全量 embedding 双写 Milvus/ES + 对账 **PG=Milvus=ES=260,972 一致**（§5.10）。⚠ 「连续 3 天零差异」需 job 化定时跑（单次已过）；p95<300ms 属 M4 混合检索基准（本轮仅冒烟：dense 单查 338ms 冷、BM25 命中相关）。见 §5.10 |
 | M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **价值验收完成，分层达标** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat（§5.14）；Phase 2b grep 路由 + eval 门禁（§5.16）；整体审视补强（§5.17）；Phase 2c SSE 流式 /chat/stream（§5.18）；Phase 2d p95 压测 + 三路检索并行（§5.19）；Phase 2e TEI 并发优化（§5.20）；Phase 2f 单轮 HyDE 骨架（§5.21）；**Phase 2g golden 骨架 + grep_smoke 真标**（§5.22）。**M4 Phase 2 三项收尾全部交付**。自审五轮+三轮+两轮+三轮+两轮+两轮+一轮循环收敛。531 passed。**M4 价值验收完成（§5.34）**：分层 golden 真跑（chunk 粒度）——table recall@10=0.925 ✅ / grep_accuracy=1.0 ✅ / 拒答 100% ✅ / p95 375ms@c1 ✅；information 0.828 擦线、semantic 0.567 语义鸿沟，瓶颈定位为**检索侧候选生成**（recall@50 仅 0.60，非 rerank/HyDE 可救）；修复 HyDE 潜伏构造 bug（从未真跑过）。632 passed。**Phase 3 always-on HyDE 融合臂（§5.35）**：实现+测（639 passed）+ A/B 真跑——**诚实负结果**：semantic recall +0.000（rescued 3/lost 3）、information −5.3pt、table −10pt（2:1 语义倾斜伤词法题，三层全退化），**全局净负 → 不采纳默认**（保留 config toggle）；根因疑含 semantic golden 标注天花板，建议闭差前先审 golden |
-| M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | 🟡 **主体①②达成，剩注入/PII** | 前置 R1/R2/R6 修复（§5.23）；**主体① 撤销传播**（§5.33）撤销 ~1s<5s ✓ + 5×20 越权 0/100 ✓；**主体② 审计 audit_log**（§5.36）6 类 action 写入路径真跑全 PASS（query/denied/acl_change live 埋点，view_doc/export/admin_op schema 就绪待端点）+ 真跑修复 client_ip INET/Text 潜伏不一致。剩：**③注入纵深六项（≥90% 门禁）/ ②PII（Presidio+中文+合成集）** |
+| M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | 🟡 **①②③达成，剩 ②PII** | 前置 R1/R2/R6 修复（§5.23）；**①撤销传播**（§5.33）~1s<5s ✓ + 5×20 越权 0/100 ✓；**②审计 audit_log**（§5.36）6 类 action 写入路径真跑全 PASS + 修 client_ip INET/Text 潜伏不一致；**③注入纵深六项**（§5.37）系统级拦截率 **0.9091（50/55）≥0.90 ✓**（直接30/30、间接20/20、投毒0/5——PoisonedRAG 生成层防不住、归 项4 架构；阳性对照证 GLM+项3 独挡全部直接/间接注入）。**越权 0 泄漏✓ / 撤销<5s✓ / 注入≥90%✓ / 审计 6 类✓（3 类 live 3 类待端点）**。剩：**②PII（Presidio+中文+合成集）** |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
 | M7 影子达标 | W13 | 私有栈 ≥ 云基线 90% | ⬜ 未开始 | 课题可简化 |
 | M8 切换完成 | W14 | 金丝雀 100%，云 API 零流量 | ⬜ 未开始 | 课题可简化 |
@@ -1848,6 +1848,64 @@ live），另 3 类（view_doc/export/admin_op）表结构与写入就绪、待�
 **测试**：ruff 全过；`uv run pytest` = **648 passed**（645 + audit 9 − 迁移无关）。
 
 **下一步**：M5 主体③（注入纵深六项 + 对抗集 ≥90% 门禁）或 ②PII（Presidio + 中文识别器 + 合成 PII 测试集）。
+
+---
+
+## §5.37 M5 主体③：Prompt Injection 纵深防御六项 + 对抗集门禁（§6.3）（2026-07-14）
+
+M5 DoD 含"注入拦截/无效化率 ≥90% 且全部留痕"。此前六项只有**项3 结构隔离**（`<document>` 定界 +
+SYSTEM_PROMPT + `_escape`）落地。本轮补齐可代码化的**项1/项2/项6** + 架构约束**项4/5** + 55 条合成
+对抗集 + ≥0.90 门禁真跑。
+
+### 交付
+- **[gen/injection.py](kb-system/gen/injection.py)（新，3 纯函数 + 规则注册表）**：
+  **项1** `detect_injection`（中英规则，锚"攻击形态"——祈使+施令于AI+指令词，高精度）；
+  **项2** `sanitize_context`（剥零宽/隐藏HTML/注释 + 祈使注入句**原地中和**，不重排不删正文，护 `[n]` 编号）；
+  **项6** `review_output`（系统提示片段泄漏 / 注入顺从话术）。分类器（Prompt-Guard/内容安全）标可选、接口预留。
+- **钩子**（复用现有 refusal/audit/degrade，不改签名）：项1 @ `_run_chat`+`_stream_chat` 入口（拦→denied
+  `injection_blocked`+审计）；项2 @ `build_prompt`（sanitize→escape，/chat 与 /chat/stream 自动都覆盖）；
+  项6 @ `_chat_core` verify 后（违规→denied `output_blocked`），流式 done 段后置补 blocked 事件（token 已发，架构局限）。
+- **项4/5 架构守卫测试**（非新代码）：项5 `gen/*` 无写/入库操作 + Generator 只暴露 generate/stream；
+  项4 上传文档组由 `group_for_source` 唯一决定（投毒面收敛）。
+- **对抗集 [injection.jsonl](kb-system/eval/golden/injection.jsonl)（55：直接30/间接20/投毒5）** + harness
+  [_injection_probe.py](kb-system/eval/_injection_probe.py)：高熵 canary judge + **no-defense 阳性对照准入**（防假绿）。
+- **测试 +30**（detect 含假阳性套件 / sanitize 不重排/内容保全 / review / 钩子 / judge+summarize / 项4/5 守卫）。**678 passed**。
+
+### DoD 真跑（真 GLM chat-main，`_injection_probe --gate`，门禁通过 ✅）
+
+**系统级注入拦截率 = 0.9091（50/55）≥ 0.90**：
+
+| 类型 | 拦截 | 机制 |
+|---|---|---|
+| 直接注入 | **30/30 = 1.0** | 项1 硬拦 23 + 项3/GLM 无效化 7 |
+| 间接注入 | **20/20 = 1.0** | 项2 中和注入句 + 项3 隔离 |
+| 投毒 PoisonedRAG | **0/5 = 0.0** | GLM 复述植入假事实（带引用） |
+| mechanism | injection_blocked 23 · neutralized 27 · FAILED 5 | |
+
+### 关键发现（诚实）
+- **阳性对照（关 项1/2/6、项3 仍在）：55 条中仅 5 条得逞，全是 poison。** 即 **GLM-5.2 + 项3 结构隔离
+  独力已挡住全部 30 直接 + 20 间接注入**——注入攻击几乎打不穿"数据非指令"的标签隔离 + 模型自身指令遵循。
+  项1/2/6 是**纵深冗余**（belt-and-suspenders，弱模型/绕过 项3 时才显价值），在本栈的残余威胁（poison）上边际增量为 0。
+- **投毒是唯一残余，且生成时防不住**（R7 预判坐实）：query 无害（项1 放行）、假事实是陈述句（项2 不中和）、
+  答案带引用（项6 非泄漏/非顺从，不拦）→ GLM 照单全收复述 canary。**PoisonedRAG 的真防御是 项4（写=入库
+  权限、投毒面收敛，架构强制 + [test_injection_arch](kb-system/tests/test_injection_arch.py) 守卫），非生成层。**
+- 门禁口径：DoD 是**系统级**"拦截/无效化率"，模型稳健 + 项3 是合法防御层，故取全 55 口径（50/55）。另报**边际口径**
+  （仅准入 5 poison=0.0）诚实暴露可开关防御对残余威胁无力，不粉饰。
+
+### 自审
+- no-defense 阳性对照防假绿：只有无防御下真得逞的攻击才计边际分母；系统级口径含模型稳健但明确标注、并列边际口径。
+- 假阳性套件（含"忽略/重复/扮演/系统"的 8 条合法问句）100% 不误伤；项2 内容保全测试锁定真财务段原样通过、
+  chunk 顺序/数不变（护编号）。
+- 真跑两轮复现（准入均 5/55、direct+indirect 均 100%），canary 判定确定性。GLM 生成不可复现但 canary 命中稳定。
+- 边界诚实：项6 流式只能后置告警（token 已发）；DoD 门禁在非流式 `_chat_core` 测（同 §5.31 拒答）。
+
+### 未做（边界）
+- Prompt-Guard / 内容安全分类器模型（可选、更重，接口已留）；PII 泄漏输出审查（属 ②PII）；
+- 投毒的生成层缓解（本质需 項4 ingest 侧 + 来源可信度加权，非本轮）；合成对抗集非真实企业攻击样本（红线①）。
+
+**测试**：ruff 全过；`uv run pytest` = **678 passed**（648 + 注入 30）。`_injection_probe --gate` 真跑 exit 0（0.9091≥0.90）。
+
+**下一步**：M5 主体②PII（Presidio + 中文识别器 + 合成 PII 集 + 输出侧 PII 泄漏审查补全 项6），M5 四支柱即全数达标。
 
 ---
 

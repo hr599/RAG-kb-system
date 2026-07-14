@@ -94,8 +94,8 @@ def test_litellm_generator_payload_structure() -> None:
         {"role": "user", "content": "用户问题"},
     ]
     assert (
-        captured["payload"]["max_tokens"] == 4096
-    )  # GLM-5.2 推理模型需较大（默认 4096，见 config.gen_max_tokens）
+        captured["payload"]["max_tokens"] == 8192
+    )  # GLM-5.2 推理模型需较大（默认 8192，见 config.gen_max_tokens）
     assert captured["auth"] == "Bearer sk-test"
 
 

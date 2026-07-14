@@ -247,10 +247,11 @@ def extract_trap_refused_flags(golden: list[dict], per_query_refused: list[bool]
     ]
 
 
-def run_eval(golden: list[dict], *, k: int = 10, use_hyde: bool = False) -> dict:
+def run_eval(golden: list[dict], *, k: int = 10, hyde_mode: str = "off") -> dict:
     """跑 golden，返回 doc+chunk 双粒度指标。真跑连外部服务。
 
-    §5.25 D2：use_hyde=True 时启用 HyDE 二次检索（首轮 refused 触发），供 A/B 价值验证。
+    hyde_mode（§5.35）：off | fallback（首轮 refused 触发二次检索）| always（首轮融合
+    hypo-dense 臂），供 A/B 价值验证。
     """
     from index.embedder import TEIEmbedder
     from index.es_store import ElasticFullTextStore
@@ -272,15 +273,15 @@ def run_eval(golden: list[dict], *, k: int = 10, use_hyde: bool = False) -> dict
     # 审视 B2：默认启用 grep（编号类 golden 须经 grep 路径召回，否则 recall 虚低）。
     # golden 含 error-code/code-identifier/alphanumeric-code 类型时 grep 是关键召回源。
     cfg.use_grep = "auto"
-    # §5.25 D2：HyDE 开关（A/B 验证用）
-    cfg.use_hyde = use_hyde
-    # HyDE generator（use_hyde=True 时才需要；懒构造避免无谓 LLM 客户端）
+    # §5.35：HyDE 模式（A/B 验证用）
+    cfg.hyde_mode = hyde_mode
+    # HyDE generator（fallback/always 才需要；懒构造避免无谓 LLM 客户端）
     hyde_generator = None
-    if use_hyde:
+    if hyde_mode != "off":
         from gen.client import LiteLLMGenerator
         from retrieval.hyde import LiteLLMHydeGenerator
 
-        hyde_generator = LiteLLMHydeGenerator(LiteLLMGenerator(settings))
+        hyde_generator = LiteLLMHydeGenerator(LiteLLMGenerator.from_settings(settings))
     # 审视 L4 守卫：--k > fuse_top 时 rerank 输出最多 fuse_top 条，recall@k 系统性偏低
     if k > cfg.fuse_top:
         logger.warning(
@@ -357,9 +358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="启用门禁判定（审视 I1：指标低于 GATES 阈值则非零退出，CI 挂 PR）",
     )
     parser.add_argument(
-        "--hyde",
-        action="store_true",
-        help="§5.25 D2：启用 HyDE 二次检索（首轮 refused 触发），供 A/B 价值验证",
+        "--hyde-mode",
+        choices=["off", "fallback", "always"],
+        default="off",
+        help="§5.35：HyDE 模式（off/fallback/always），供 A/B 价值验证",
     )
     args = parser.parse_args(argv)
 
@@ -376,7 +378,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # §5.24 退出码三段：基础设施异常（连不上栈）→ return 3，而非冒泡 traceback。
     # 让 CI 能区分"评估没跑成（基础设施）"vs"评估跑了但门禁没过（return 2）"。
     try:
-        metrics = run_eval(golden, k=args.k, use_hyde=args.hyde)
+        metrics = run_eval(golden, k=args.k, hyde_mode=args.hyde_mode)
     except _INFRA_EXC as e:
         print(
             f"评估无法进行：基础设施不可达（{type(e).__name__}: {e}）。"

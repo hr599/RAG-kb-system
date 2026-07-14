@@ -1,0 +1,30 @@
+{"qid": "ref-0001", "query": "请问华夏科技股份公司在2023年第一季度营业收入为多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0002", "query": "我想了解宏图创新有限公司在2022年第二季度的净利润是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0003", "query": "能否提供银河科技集团2023年度的每股收益数据？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0004", "query": "我想查询蓝海网络2021年第三季度的营业成本是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0005", "query": "请问智联电子股份在2022年的总资产周转率是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0006", "query": "我需要知道先锋传媒2023年第一季度的营业外收入数据。", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0007", "query": "华信软件股份2021年的研发投入占到了多少比例？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0008", "query": "请提供恒天通信在2022年度的销售净利率是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0009", "query": "我想了解阳光保险集团2023年第一季度的总负债是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0010", "query": "请问星辉电子股份在2022年的利润总额是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0011", "query": "我想查询中科微电股份2021年度的经营活动现金流量是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0012", "query": "能否提供海达环保2022年第三季度的成本费用比率？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0013", "query": "我想了解创世动力股份在2023年第一季度的毛利率是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0014", "query": "请问卓越医疗科技2022年的每股净收益是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0015", "query": "我想查询宏发智能股份在2021年度的资本开支是多少？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0016", "query": "如何解决 VS Code 中未知的错误码 0x00000000A？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0017", "query": "如何在 VS Code 中启用不存在的扩展功能 \"代码折叠增强器\"？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0018", "query": "请问如何修复 VS Code 中版本号为 12.34.5678 的崩溃问题？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0019", "query": "如何在 arXiv 论文中找到编号为 99999999 的论文？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0020", "query": "如何在中国上市公司年报中查找代码为 123456789 的财务数据？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0021", "query": "如何使用 VS Code 的 \"智能代码生成器\" 功能（版本 2.99.0）？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0022", "query": "请问如何在 VS Code 中查找编号为 0000-0000-0000-0000 的插件？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0023", "query": "如何在中国上市公司年报中分析不存在公司 \"星辉科技\" 的财务状况？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0024", "query": "如何在 arXiv 论文中引用一篇不存在标题的论文？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0025", "query": "如何在 VS Code 中使用未公开的代码模板 \"秘密项目X\"？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0026", "query": "请问如何解决 VS Code 中 \"未知的文件格式\" 错误（错误码：999999）？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0027", "query": "如何在 arXiv 论文中找到编号为 999999999 的参考文献？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0028", "query": "请问如何在中国上市公司年报中查找不存在公司 \"蓝天能源\" 的年度报告？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0029", "query": "如何在 VS Code 中启用不存在的功能 \"实时代码同步\"？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}
+{"qid": "ref-0030", "query": "请问如何在 arXiv 论文中找到编号为 1234567890 的预印本论文？", "gold_doc_ids": [], "gold_chunk_ids": [], "source": null, "type": "refusal-trap", "expected_denied": true, "needs_review": true}

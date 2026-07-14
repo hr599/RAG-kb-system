@@ -139,7 +139,11 @@ class Settings(BaseSettings):
     # rerank top-1 低于此判拒答（起步 0.3）
     retrieval_rerank_min_score: float = 0.3
     # HyDE 触发阈值（top-10 rerank 全低于则二次检索）——占位，本轮未用
+    # 注：always 模式忽略此阈值（首轮即融合 hyde 臂，无 refused 触发条件）
     retrieval_hyde_threshold: float = 0.3
+    # HyDE 模式（M4 Phase 3，§5.35）：off | fallback | always。生产 toggle（env RETRIEVAL_HYDE_MODE），
+    # 端点/eval 可 per-request 覆盖。always-on 闭语义鸿沟但每请求加一次 LLM 调用，默认保守 off。
+    retrieval_hyde_mode: str = "off"
 
     def sqlite_memory_url(self) -> str:
         """单测用：返回 sqlite 内存库连接串（PG 专有类型会方言回退）。"""

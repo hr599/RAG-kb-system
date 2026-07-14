@@ -101,7 +101,7 @@ def test_hyde_not_triggered_when_first_pass_succeeds(db_session: Session) -> Non
         checker=AclChecker(),
         user=u,
         query="苹果 营收 增长",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
         hyde_generator=counter,
     )
     assert r.hits, "前置：首轮应命中"
@@ -128,7 +128,7 @@ def test_hyde_triggered_when_first_pass_refused(db_session: Session) -> None:
         checker=AclChecker(),
         user=u,
         query="zzzqqq 不相关的乱码查询 xxxyyy",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
         hyde_generator=counter,
     )
     assert counter.call_count >= 1, "首轮 refused + use_hyde 应触发 HyDE 二次检索"
@@ -152,7 +152,7 @@ def test_hyde_no_generator_means_no_op(db_session: Session) -> None:
         checker=AclChecker(),
         user=u,
         query="苹果 营收 增长",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
     )
     r_without = retrieve(
         session=db_session,
@@ -169,8 +169,8 @@ def test_hyde_no_generator_means_no_op(db_session: Session) -> None:
     assert [h.chunk_id for h in r_with_hyde_flag.hits] == [h.chunk_id for h in r_without.hits]
 
 
-def test_hyde_use_hyde_false_never_triggers(db_session: Session) -> None:
-    """use_hyde=False（默认）→ 即使有 generator 也不触发 HyDE。"""
+def test_hyde_mode_off_never_triggers(db_session: Session) -> None:
+    """hyde_mode="off"（默认）→ 即使有 generator 也不触发 HyDE。"""
     storage, vs, fts, emb, doc = _setup(db_session)
     u = User("u_finance_mgr", groups=["grp_finance"], clearance=2)
     counter = _CountingHydeGenerator(FakeHydeGenerator())
@@ -184,10 +184,10 @@ def test_hyde_use_hyde_false_never_triggers(db_session: Session) -> None:
         checker=AclChecker(),
         user=u,
         query="zzzqqq 不相关 xxxyyy",
-        cfg=RetrieveConfig(use_hyde=False),  # 默认 False
+        cfg=RetrieveConfig(hyde_mode="off"),  # 默认 off
         hyde_generator=counter,
     )
-    assert counter.call_count == 0, "use_hyde=False 不应触发 HyDE"
+    assert counter.call_count == 0, 'hyde_mode="off" 不应触发 HyDE'
 
 
 def test_hyde_respects_acl_on_second_pass(db_session: Session) -> None:
@@ -209,7 +209,7 @@ def test_hyde_respects_acl_on_second_pass(db_session: Session) -> None:
         checker=AclChecker(),
         user=u_rd,
         query="苹果 营收 增长",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
         hyde_generator=counter,
     )
     # 即使 HyDE 触发了二次检索（counter ≥1），越权用户仍 0 命中
@@ -237,7 +237,7 @@ def test_hyde_second_pass_results_have_valid_structure(db_session: Session) -> N
         checker=AclChecker(),
         user=u,
         query="zzzqqq 不相关 xxxyyy",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
         hyde_generator=counter,
     )
     # 结构合法性（不关心是否命中，关心字段非 None/结构完整）
@@ -280,7 +280,7 @@ def test_hyde_llm_failure_degrades_to_first_pass_refused(db_session: Session) ->
         checker=AclChecker(),
         user=u,
         query="zzzqqq 不相关 xxxyyy",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
         hyde_generator=_ExplodingHydeGenerator(),
     )
     # 不抛异常（降级），返回 refused（首轮结果）
@@ -311,7 +311,7 @@ def test_hyde_empty_hypothetical_doc_skips_second_pass(db_session: Session) -> N
         checker=AclChecker(),
         user=u,
         query="zzzqqq 不相关 xxxyyy",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
         hyde_generator=_EmptyHydeGenerator(),
     )
     assert r.refused, "空假设文档应跳过二次检索，返回首轮 refused"
@@ -340,7 +340,7 @@ def test_hyde_second_pass_timings_not_overwrite_first(db_session: Session) -> No
         checker=AclChecker(),
         user=u,
         query="zzzqqq 不相关 xxxyyy",
-        cfg=RetrieveConfig(use_hyde=True),
+        cfg=RetrieveConfig(hyde_mode="fallback"),
         hyde_generator=counter,
     )
     if counter.call_count >= 1:
@@ -348,3 +348,93 @@ def test_hyde_second_pass_timings_not_overwrite_first(db_session: Session) -> No
         assert "acl" in r.timings, "首轮 acl 应保留"
         assert "rerank" in r.timings or r.refused, "首轮 rerank（若首轮有候选）或 refused"
         assert "pass2_acl" in r.timings, "二次检索应有 pass2_acl"
+
+
+# ── Phase 3（§5.35）：always-on HyDE 融合臂 ────────────────────────────
+
+
+def _do_retrieve(session, bundle, *, user, query, hyde_mode, generator=None):  # type: ignore[no-untyped-def]
+    """新 always 组的紧凑 retrieve 包装（复用 _setup 产物 bundle）。"""
+    storage, vs, fts, emb, _doc = bundle
+    return retrieve(
+        session=session,
+        storage=storage,
+        embedder=emb,
+        vector_store=vs,
+        fulltext_store=fts,
+        reranker=FakeReranker(),
+        checker=AclChecker(),
+        user=user,
+        query=query,
+        cfg=RetrieveConfig(hyde_mode=hyde_mode),
+        hyde_generator=generator,
+    )
+
+
+def test_hyde_always_fires_without_refusal(db_session: Session) -> None:
+    """always 模式：首轮命中（非 refused）也生成 hypo 臂——不再靠 refused 触发（§5.34 修正）。"""
+    bundle = _setup(db_session)
+    u = User("u_finance_mgr", groups=["grp_finance"], clearance=2)
+    counter = _CountingHydeGenerator(FakeHydeGenerator())
+    r = _do_retrieve(db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="always", generator=counter)
+    assert r.hits, "前置：首轮应命中"
+    assert counter.call_count >= 1, "always 模式应无条件生成 hypo 臂（即使首轮命中）"
+
+
+def test_hyde_always_adds_hyde_dense_arm(db_session: Session) -> None:
+    """always 模式：hypo 臂融入首轮 RRF（timings 含 hyde_gen/embed/dense），无第二趟（无 pass2_）。"""
+    bundle = _setup(db_session)
+    u = User("u_finance_mgr", groups=["grp_finance"], clearance=2)
+    r = _do_retrieve(
+        db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="always",
+        generator=FakeHydeGenerator(),
+    )
+    assert "hyde_gen" in r.timings and "hyde_embed" in r.timings and "hyde_dense" in r.timings
+    assert not any(k.startswith("pass2_") for k in r.timings), "always 模式无第二趟，不应有 pass2_ 键"
+
+
+def test_hyde_always_degrades_on_llm_failure(db_session: Session) -> None:
+    """always 模式：hypo 臂 LLM 失败 → 丢弃该臂、不抛异常，结果同无 hyde baseline。"""
+    bundle = _setup(db_session)
+    u = User("u_finance_mgr", groups=["grp_finance"], clearance=2)
+    base = _do_retrieve(db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="off")
+    r = _do_retrieve(
+        db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="always",
+        generator=_ExplodingHydeGenerator(),
+    )
+    assert [h.chunk_id for h in r.hits] == [h.chunk_id for h in base.hits], "失败丢臂应退化为 baseline"
+
+
+def test_hyde_always_empty_doc_drops_arm(db_session: Session) -> None:
+    """always 模式：空假设文档 → hyde_gen 有但不 embed/dense，臂丢弃，结果同 baseline。"""
+    bundle = _setup(db_session)
+    u = User("u_finance_mgr", groups=["grp_finance"], clearance=2)
+    base = _do_retrieve(db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="off")
+    r = _do_retrieve(
+        db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="always",
+        generator=_EmptyHydeGenerator(),
+    )
+    assert "hyde_gen" in r.timings, "空文档仍应记录 hyde_gen 耗时"
+    assert "hyde_embed" not in r.timings and "hyde_dense" not in r.timings, "空文档不应 embed/dense"
+    assert [h.chunk_id for h in r.hits] == [h.chunk_id for h in base.hits]
+
+
+def test_hyde_always_no_generator_no_op(db_session: Session) -> None:
+    """always 模式 + generator=None → 不启用臂（不崩），结果同 baseline。"""
+    bundle = _setup(db_session)
+    u = User("u_finance_mgr", groups=["grp_finance"], clearance=2)
+    base = _do_retrieve(db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="off")
+    r = _do_retrieve(db_session, bundle, user=u, query="苹果 营收 增长", hyde_mode="always", generator=None)
+    assert [h.chunk_id for h in r.hits] == [h.chunk_id for h in base.hits]
+    assert "hyde_gen" not in r.timings, "无 generator 时不应跑 hypo 臂"
+
+
+def test_hyde_always_respects_acl(db_session: Session) -> None:
+    """红线②：always 模式的 hypo 臂命中仍走三层 ACL——越权用户 0 泄漏。"""
+    bundle = _setup(db_session)
+    u_rd = User("u_rd", groups=["grp_rd"], clearance=1)  # 无 grp_finance
+    counter = _CountingHydeGenerator(FakeHydeGenerator())
+    r = _do_retrieve(db_session, bundle, user=u_rd, query="苹果 营收 增长", hyde_mode="always", generator=counter)
+    assert counter.call_count >= 1, "always 应生成 hypo 臂"
+    assert r.hits == [], "越权用户 hypo 臂命中仍被第 3 层 ACL 剔除，0 泄漏"
+    assert r.refused

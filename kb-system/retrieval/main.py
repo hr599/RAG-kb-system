@@ -23,7 +23,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Literal
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from starlette.responses import StreamingResponse
@@ -73,13 +73,17 @@ async def health() -> HealthStatus:
 
 
 class RetrieveRequest(BaseModel):
-    query: str
+    # query 长度上限（Phase 3）：always-on HyDE 把 query→LLM 面扩到每请求，对齐 ChatRequest.query
+    # 的 2000 cap，限注入放大与成本
+    query: str = Field(..., max_length=2000)
     user_id: str
     top_k: int = 8
     # 审视 I2：Literal 校验，拒绝无效值（"AUTO"/"true"/拼写错误）静默关闭 grep
     use_grep: Literal["auto", "off", "on"] = "auto"
-    # §5.25 D2：HyDE 开关（默认 False 保守；True 时首轮 refused 触发二次检索）
-    use_hyde: bool = False
+    # HyDE 模式（M4 Phase 3，§5.35）：off | fallback（首轮 refused 触发二次检索）| always（首轮
+    # 融合 hypo-dense 臂，闭语义鸿沟）。默认 None = 用服务端设置（RETRIEVAL_HYDE_MODE，默认 off）；
+    # 显式传值则 per-request 覆盖。
+    hyde_mode: Literal["off", "fallback", "always"] | None = None
 
 
 class RetrievedChunkOut(BaseModel):
@@ -184,8 +188,8 @@ class _Components:
 
         self.generator = LiteLLMGenerator.from_settings(settings)
         self.nli_judge = None  # NLI 二级校验暂关（Phase 2a 先只做重叠一级；真跑可接 chat-cheap）
-        # Phase 2f：HyDE 组件（复用 chat-main generator 包装）。use_hyde 默认 False，
-        # 仅在 cfg.use_hyde=True 时触发二次检索——构造 generator 无副作用（懒加载连接）。
+        # HyDE 组件（复用 chat-main generator 包装）。默认 off，仅 fallback/always 模式用——
+        # 构造 generator 无副作用（懒加载连接）。
         from retrieval.hyde import LiteLLMHydeGenerator
 
         self.hyde_generator = LiteLLMHydeGenerator(self.generator)
@@ -195,11 +199,13 @@ class _Components:
 _components = _Components()
 
 
-def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
+def _run_retrieve(req: RetrieveRequest, client_ip: str | None = None) -> RetrieveResponse:
+    from authz.audit import log_audit
     from authz.core import load_user
     from retrieval.core import RetrieveConfig, retrieve
 
     _components.ensure()
+    t0 = time.perf_counter()
     cfg = RetrieveConfig(
         rrf_k=_components.cfg.rrf_k,
         candidate_size=_components.cfg.candidate_size,
@@ -207,8 +213,8 @@ def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
         top_k=req.top_k,
         rerank_min_score=_components.cfg.rerank_min_score,
         use_grep=req.use_grep,
-        # §5.25 D2：HyDE 开关由请求传入（默认 False；A/B 验证时传 True）
-        use_hyde=req.use_hyde,
+        # HyDE 模式：req 显式传值覆盖，否则用服务端设置（_components.cfg 由 from_settings 读 env）
+        hyde_mode=req.hyde_mode if req.hyde_mode is not None else _components.cfg.hyde_mode,
     )
     session = _components.session_local()
     try:
@@ -225,6 +231,18 @@ def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
             query=req.query,
             cfg=cfg,
             hyde_generator=getattr(_components, "hyde_generator", None),
+        )
+        # 审计（§6.4）：query（正常）/ denied（拒答或越权全剔致 refused）。独立 session 写，
+        # best-effort（写失败不反噬本请求）。用 _components.session_local（业务 session 只读、无 commit）。
+        log_audit(
+            _components.session_local,
+            user_id=req.user_id,
+            action="denied" if result.refused else "query",
+            query_text=req.query,
+            retrieved_chunk_ids=[h.chunk_id for h in result.hits],
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            client_ip=client_ip,
+            denied=result.refused,
         )
         return RetrieveResponse(
             hits=[RetrievedChunkOut(**vars(h)) for h in result.hits],
@@ -246,12 +264,13 @@ def _run_retrieve(req: RetrieveRequest) -> RetrieveResponse:
 
 
 @app.post("/retrieve", response_model=RetrieveResponse)
-async def retrieve_endpoint(req: RetrieveRequest) -> RetrieveResponse:
+async def retrieve_endpoint(req: RetrieveRequest, request: Request) -> RetrieveResponse:
     """混合检索（三层 ACL + rerank + 回填 parent）。同步管线在线程池跑，不阻塞事件循环。
 
     生成与流式 /chat 留后续阶段；本端点直接返回排序后的 chunk + parent 上下文。
     """
-    return await run_in_threadpool(_run_retrieve, req)
+    client_ip = request.client.host if request.client else None
+    return await run_in_threadpool(_run_retrieve, req, client_ip)
 
 
 # 编程 bug 异常类（审视 E1：这些应冒泡成 500 而非被吞成拒答）
@@ -342,7 +361,7 @@ def _retrieve_for_chat(req: ChatRequest, session):  # type: ignore[no-untyped-de
         top_k=req.top_k,
         rerank_min_score=_components.cfg.rerank_min_score,
         use_grep="auto",  # /chat 默认 auto（编号类查询经 grep 增强召回）
-        use_hyde=False,  # Phase 2f：保守默认 off（触发条件由 retrieve 内部 refused 判定）
+        hyde_mode="off",  # /chat 保守 off（always-on 热路径 LLM 成本，验证后再议，§5.35）
     )
     user = load_user(session, req.user_id)
     return retrieve(
@@ -356,20 +375,38 @@ def _retrieve_for_chat(req: ChatRequest, session):  # type: ignore[no-untyped-de
         user=user,
         query=req.query,
         cfg=cfg,
-        # getattr 兜底：测试用 _FakeComponents 替身可能无此属性（use_hyde=False 时不触发）
+        # getattr 兜底：测试用 _FakeComponents 替身可能无此属性（hyde_mode=off 时不触发）
         hyde_generator=getattr(_components, "hyde_generator", None),
     )
 
 
-def _run_chat(req: ChatRequest) -> ChatResponse:
+def _run_chat(req: ChatRequest, client_ip: str | None = None) -> ChatResponse:
     """端到端问答（Phase 2a 非流式）：检索 → _chat_core（生成/校验/拒答）。
 
     流程：load_user → retrieve() → _chat_core（refused? 拒答 : build_prompt → generate → verify）。
     """
+    from authz.audit import answer_digest, log_audit
     from gen.refusal import RETRIEVAL_UNAVAILABLE
 
     log = logging.getLogger(__name__)
     _components.ensure()
+    t0 = time.perf_counter()
+
+    def _audit(resp: ChatResponse) -> ChatResponse:
+        """审计 §6.4：query（正常答）/ denied（拒答）。答案只留 sha256 摘要（隐私 + 存储）。"""
+        log_audit(
+            _components.session_local,
+            user_id=req.user_id,
+            action="denied" if resp.denied else "query",
+            query_text=req.query,
+            answer_sha256=answer_digest(resp.answer),
+            model="chat-main",
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+            client_ip=client_ip,
+            denied=resp.denied,
+        )
+        return resp
+
     session = _components.session_local()
     try:
         try:
@@ -379,21 +416,24 @@ def _run_chat(req: ChatRequest) -> ChatResponse:
             raise
         except Exception as e:  # noqa: BLE001 — 基础设施异常降级（审视 H1/E1）
             log.warning("检索失败，降级为拒答：%s", type(e).__name__)
-            return ChatResponse(
-                answer=RETRIEVAL_UNAVAILABLE, denied=True, denied_reason="retrieval_unavailable"
+            return _audit(
+                ChatResponse(
+                    answer=RETRIEVAL_UNAVAILABLE, denied=True, denied_reason="retrieval_unavailable"
+                )
             )
-        return _chat_core(result, req.query, _components.generator, _components.nli_judge)
+        return _audit(_chat_core(result, req.query, _components.generator, _components.nli_judge))
     finally:
         session.close()
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat_endpoint(req: ChatRequest) -> ChatResponse:
+async def chat_endpoint(req: ChatRequest, request: Request) -> ChatResponse:
     """端到端问答（Phase 2a 非流式）：检索 → 编号引用生成 → 引用后校验 → 拒答。
 
     同步管线在线程池跑。流式见 POST /chat/stream（Phase 2c）。
     """
-    return await run_in_threadpool(_run_chat, req)
+    client_ip = request.client.host if request.client else None
+    return await run_in_threadpool(_run_chat, req, client_ip)
 
 
 # ── Phase 2c：SSE 流式 /chat/stream ──

@@ -1,6 +1,6 @@
 """HyDE 语义价值验证 A/B 探针（progress §5.25 D2）。
 
-对比 use_hyde=False vs True 的 recall@10/MRR 差值，验证 HyDE 二次检索是否真改善语义型查询。
+对比 hyde_mode=off vs always 的 recall@10/MRR 差值，验证 always-on HyDE 融合臂是否真改善语义型查询。
 
 设计意图：HyDE 只对"BM25 必 miss 的语义型查询"有提升空间（首轮 refused 才触发）。
 smoke 集是抽取式易查询（BM25 已命中），HyDE 无提升空间——须用语义型 golden 或难例集。
@@ -23,10 +23,10 @@ from eval.run_eval import _admin_user, _load_golden, compute_metrics
 logger = logging.getLogger(__name__)
 
 
-def _run_one_pass(golden, *, use_hyde: bool, k: int) -> dict:  # type: ignore[no-untyped-def]
-    """跑一遍 golden（指定 use_hyde），返回 metrics + per_query_hits。
+def _run_one_pass(golden, *, hyde_mode: str, k: int) -> dict:  # type: ignore[no-untyped-def]
+    """跑一遍 golden（指定 hyde_mode），返回 metrics + per_query_hits。
 
-    复用 run_eval 的组件构造逻辑，但抽出来以便 A/B 两遍用不同 use_hyde。
+    复用 run_eval 的组件构造逻辑，但抽出来以便 A/B 两遍用不同 hyde_mode。
     """
     from authz.core import AclChecker
     from index.embedder import TEIEmbedder
@@ -49,13 +49,13 @@ def _run_one_pass(golden, *, use_hyde: bool, k: int) -> dict:  # type: ignore[no
     cfg = RetrieveConfig.from_settings(settings)
     cfg.top_k = max(k, cfg.top_k)
     cfg.use_grep = "auto"
-    cfg.use_hyde = use_hyde
+    cfg.hyde_mode = hyde_mode
     hyde_generator = None
-    if use_hyde:
+    if hyde_mode != "off":
         from gen.client import LiteLLMGenerator
         from retrieval.hyde import LiteLLMHydeGenerator
 
-        hyde_generator = LiteLLMHydeGenerator(LiteLLMGenerator(settings))
+        hyde_generator = LiteLLMHydeGenerator(LiteLLMGenerator.from_settings(settings))
 
     user = _admin_user()
     per_query_hits: list[list] = []  # type: ignore[type-arg]
@@ -85,14 +85,14 @@ def _run_one_pass(golden, *, use_hyde: bool, k: int) -> dict:  # type: ignore[no
 
 
 def run_ab_comparison(golden, *, k: int = 10) -> dict:  # type: ignore[no-untyped-def]
-    """A/B 对比：use_hyde=False vs True，返回两套 metrics + per-query 差值。
+    """A/B 对比：hyde_mode=off vs always，返回两套 metrics + per-query 差值。
 
     纯编排函数（组件构造在 _run_one_pass 内）。供 main 与测试调用。
     """
-    logger.info("A/B 对比开始：先跑 use_hyde=False（baseline）...")
-    baseline = _run_one_pass(golden, use_hyde=False, k=k)
-    logger.info("再跑 use_hyde=True（HyDE 二次检索）...")
-    hyde_on = _run_one_pass(golden, use_hyde=True, k=k)
+    logger.info("A/B 对比开始：先跑 hyde_mode=off（baseline）...")
+    baseline = _run_one_pass(golden, hyde_mode="off", k=k)
+    logger.info("再跑 hyde_mode=always（首轮融合 hypo-dense 臂）...")
+    hyde_on = _run_one_pass(golden, hyde_mode="always", k=k)
 
     # per-query 差值：哪些 query HyDE 救回来了（baseline 0 命中 → hyde 命中）
     per_query_diff = []

@@ -38,7 +38,7 @@ def test_run_ab_comparison_identifies_rescued(monkeypatch) -> None:  # type: ign
 
     call_count = {"n": 0}
 
-    def _mock_pass(golden, *, use_hyde, k):  # type: ignore[no-untyped-def]
+    def _mock_pass(golden, *, hyde_mode, k):  # type: ignore[no-untyped-def]
         call_count["n"] += 1
         return baseline_result if call_count["n"] == 1 else hyde_result
 
@@ -63,7 +63,7 @@ def test_run_ab_comparison_identifies_lost(monkeypatch) -> None:  # type: ignore
 
     call_count = {"n": 0}
 
-    def _mock_pass(golden, *, use_hyde, k):  # type: ignore[no-untyped-def]
+    def _mock_pass(golden, *, hyde_mode, k):  # type: ignore[no-untyped-def]
         call_count["n"] += 1
         if call_count["n"] == 1:  # baseline 命中
             return {
@@ -96,6 +96,27 @@ def test_run_ab_comparison_no_diff_when_identical(monkeypatch) -> None:  # type:
         "hits": [[_MockHit("c1")]],
         "refused": [False],
     }
-    monkeypatch.setattr(_hyde_probe, "_run_one_pass", lambda golden, *, use_hyde, k: same_result)
+    monkeypatch.setattr(_hyde_probe, "_run_one_pass", lambda golden, *, hyde_mode, k: same_result)
     result = _hyde_probe.run_ab_comparison(golden, k=10)
     assert result["per_query_diff"] == []
+
+
+def test_run_ab_comparison_passes_off_then_always(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """§5.35：A/B 应先跑 hyde_mode="off"（baseline）再跑 "always"（treatment）。"""
+    from eval import _hyde_probe
+
+    golden = [{"qid": "q1", "query": "x", "gold_chunk_ids": ["c1"]}]
+    same_result = {
+        "metrics": {"recall@10_chunk": 1.0, "mrr_chunk": 1.0, "n": 1},
+        "hits": [[_MockHit("c1")]],
+        "refused": [False],
+    }
+    modes: list[str] = []
+
+    def _capture(golden, *, hyde_mode, k):  # type: ignore[no-untyped-def]
+        modes.append(hyde_mode)
+        return same_result
+
+    monkeypatch.setattr(_hyde_probe, "_run_one_pass", _capture)
+    _hyde_probe.run_ab_comparison(golden, k=10)
+    assert modes == ["off", "always"], "A/B 顺序应为 off(baseline) → always(treatment)"

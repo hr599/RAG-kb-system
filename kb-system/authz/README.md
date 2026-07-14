@@ -11,7 +11,7 @@
 - `AclChecker.check(session, user, doc_id)` / 模块级 `check(...)`（第 3 层：PG `doc_acl × user.groups` 交集，按 `(doc_id, acl_version)` 缓存）。
 - `load_user(session, user_id)`：groups 查 `user_groups`；**clearance 暂从 `acl_seed.TEST_USERS` 取（dev 模拟用户专用），生产需持久化，留 M5**。
 
-第 2 层（ES `acl_groups` terms）在 `index/es_store.search_bm25` 就近做。PII/注入/审计/变更传播仍 M5。
+第 2 层（ES `acl_groups` terms）在 `index/es_store.search_bm25` 就近做。`admin.py` 已落撤销/赋权原语（§5.33）。PII/注入/审计仍 M5。
 
 ## 后续阶段交付物（v2 §6）
 
@@ -23,7 +23,9 @@
 | 2. ES 细过滤 | terms filter on `acl_groups` | update_by_query 秒~分钟级 | ✅ M4（search_bm25 + B1 update_acl_by_doc） |
 | 3. PG 兜底校验 | `check(user, doc_id) -> bool`，缓存 key 含 `acl_version` | 实时 | ✅ M4（AclChecker） |
 
-权限变更传播：管理端改 ACL → PG 事务内 `acl_version+1` → webhook → ES `update_by_query`。撤销即时生效（第 3 层 PG 兜底 + 缓存失效），新增授权异步可见。**传播 webhook/worker 与 acl_version bump 逻辑留 M5**（本轮 check 已按 acl_version 缓存，bump 即失效）。
+权限变更传播：管理端改 ACL → PG 事务内 `acl_version+1` → ES `update_by_query(refresh=True)`。撤销即时生效（第 3 层 PG 兜底 + 缓存失效），新增授权异步可见。
+
+**§5.33 已落地**：`admin.py` 提供 `revoke_doc_acl` / `grant_doc_acl` 单事务原子原语（删/加 doc_acl 行 + `refresh_acl_one` bump + ES 传播），端到端实测撤销传播 **~1s 生效**（<5s 红线②达标，见 `eval/_revoke_probe.py`）。**webhook / Celery worker 异步传播 + HTTP admin 端点（含鉴权）仍留后续**——当前同步事务已满足 <5s，异步是 M7 运维态。
 
 ### PII 检测与脱敏（v2 §6.2）
 
@@ -39,7 +41,7 @@ Presidio + 中文识别器（身份证/手机/银行卡 Luhn/姓名 NER）→ �
 
 ## M5 DoD（v2 §6）
 
-- 越权用例（5 模拟用户 × 20 条跨权限查询）**0 泄漏**
-- 权限撤销后 <5s 生效
-- 注入用例集拦截/无效化率 ≥90% 且全部留痕
-- 审计日志覆盖全部 6 类 action
+- 越权用例（5 模拟用户 × 20 条跨权限查询）**0 泄漏** — ✅ §5.33（100 次 0 泄漏；覆盖范围说明：u_legal/u_hr/u_admin 无语料，0 命中验 fail-closed 但非独立充分证据）
+- 权限撤销后 <5s 生效 — ✅ §5.33（实测 ~1s，`eval/_revoke_probe.py` A 段）
+- 注入用例集拦截/无效化率 ≥90% 且全部留痕 — ⬜ M5 主体②
+- 审计日志覆盖全部 6 类 action — ⬜ M5 主体③

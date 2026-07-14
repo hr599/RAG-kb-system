@@ -384,7 +384,7 @@ def test_main_gate_fails_exits_2(monkeypatch, tmp_path) -> None:  # type: ignore
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10, use_hyde=False: {"recall@10_chunk": 0.5, "mrr_chunk": 0.5, "n": 1},
+        lambda golden, k=10, hyde_mode="off": {"recall@10_chunk": 0.5, "mrr_chunk": 0.5, "n": 1},
     )
     rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10", "--gate"])
     assert rc == 2
@@ -402,7 +402,7 @@ def test_main_gate_pass_exits_0(monkeypatch, tmp_path) -> None:  # type: ignore[
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10, use_hyde=False: {
+        lambda golden, k=10, hyde_mode="off": {
             "recall@10_chunk": 0.95,
             "mrr_chunk": 0.85,
             "ndcg@10_chunk": 0.85,
@@ -431,7 +431,7 @@ def test_main_gate_k_not_10_exits_2(monkeypatch, tmp_path) -> None:  # type: ign
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10, use_hyde=False: {"recall@10_chunk": 0.95, "mrr_chunk": 0.85, "n": 1},
+        lambda golden, k=10, hyde_mode="off": {"recall@10_chunk": 0.95, "mrr_chunk": 0.85, "n": 1},
     )
     rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "5", "--gate"])
     assert rc == 2
@@ -448,7 +448,7 @@ def test_main_no_gate_exits_0(monkeypatch, tmp_path) -> None:  # type: ignore[no
     monkeypatch.setattr(
         run_eval_mod,
         "run_eval",
-        lambda golden, k=10, use_hyde=False: {"recall@10_chunk": 0.0, "mrr_chunk": 0.0, "n": 1},
+        lambda golden, k=10, hyde_mode="off": {"recall@10_chunk": 0.0, "mrr_chunk": 0.0, "n": 1},
     )
     rc = run_eval_mod.main(["--golden", str(golden_path), "--k", "10"])
     assert rc == 0
@@ -482,7 +482,7 @@ def test_main_infra_error_exits_3(monkeypatch, tmp_path) -> None:  # type: ignor
 
     golden_path = _write_golden(tmp_path)
 
-    def _raise_infra(golden, k=10, use_hyde=False):  # type: ignore[no-untyped-def]
+    def _raise_infra(golden, k=10, hyde_mode="off"):  # type: ignore[no-untyped-def]
         raise httpx.ConnectError("Milvus unreachable")
 
     monkeypatch.setattr(run_eval_mod, "run_eval", _raise_infra)
@@ -499,7 +499,7 @@ def test_main_programming_error_not_caught_as_infra(monkeypatch, tmp_path) -> No
 
     golden_path = _write_golden(tmp_path)
 
-    def _raise_bug(golden, k=10, use_hyde=False):  # type: ignore[no-untyped-def]
+    def _raise_bug(golden, k=10, hyde_mode="off"):  # type: ignore[no-untyped-def]
         raise ValueError("programming bug")
 
     monkeypatch.setattr(run_eval_mod, "run_eval", _raise_bug)

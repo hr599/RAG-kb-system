@@ -42,14 +42,17 @@ _SMOKE_PATH = Path(__file__).parent / "golden" / "smoke.jsonl"
 _GREP_SMOKE_PATH = Path(__file__).parent / "golden" / "grep_smoke.jsonl"
 
 
-def _load_queries() -> list[str]:
-    """加载压测 query 集（smoke + grep_smoke，抽 query 字段）。
+def _load_queries(paths: Sequence[Path] | None = None) -> list[str]:
+    """加载压测 query 集（抽 query 字段）。
 
-    smoke 23 条（extracted-phrase，BM25 强信号）+ grep_smoke 5 条（编号/代码标识符，
-    触发 grep 路由）。共 28 条循环抽样。
+    默认 smoke 23 条（extracted-phrase，BM25 强信号）+ grep_smoke 5 条（编号/代码标识符，
+    触发 grep 路由）共 28 条——**易查询上界，非 DoD 达标证据**。
+    传 paths（--queries）可换真实分布 golden（information/semantic/table），得可作 DoD
+    证据的 p95。循环抽样。
     """
+    src_paths = paths if paths is not None else (_SMOKE_PATH, _GREP_SMOKE_PATH)
     queries: list[str] = []
-    for path in (_SMOKE_PATH, _GREP_SMOKE_PATH):
+    for path in src_paths:
         if path.exists():
             for row in _load_golden(path):
                 q = row.get("query", "").strip()
@@ -172,18 +175,27 @@ def _print_stats(concurrency: int, latencies: list[float], total_reqs: int) -> N
     )
 
 
-async def _run(base_url: str, concurrencies: list[int], reqs: int, user_id: str) -> list[dict]:
+async def _run(
+    base_url: str,
+    concurrencies: list[int],
+    reqs: int,
+    user_id: str,
+    query_paths: Sequence[Path] | None = None,
+) -> list[dict]:
     """跑全梯度压测。返回每梯度的统计 dict（concurrency/p50/p95/p99/mean/max/fail）。"""
-    queries = _load_queries()
+    queries = _load_queries(query_paths)
     if not queries:
         print("错误：无 query 可用（smoke.jsonl 不存在？先跑 python -m eval._build_smoke）")
         return []
-    print(f"query 集：{len(queries)} 条（smoke + grep_smoke 循环抽样）")
+    # 标注 query 集来源：默认 smoke（易查询上界，非 DoD 证据）vs 自定义 --queries（真实分布）
+    q_label = "默认 smoke+grep（易查询上界，非 DoD 证据）" if query_paths is None else "自定义真实分布 golden"
+    print(f"query 集：{len(queries)} 条（{q_label}，循环抽样）")
     print(f"压测目标：{base_url}/retrieve | user={user_id} | 每档 {reqs} req\n")
 
     await _warmup(base_url, queries, user_id)
 
-    print(f"{'梯度压测（标注：smoke 易查询上界，非 DoD 达标证据）':=^72}")
+    banner = "梯度压测（smoke 易查询上界）" if query_paths is None else "梯度压测（真实分布 golden）"
+    print(f"{banner:=^72}")
     results: list[dict] = []
     for c in concurrencies:
         latencies, fail_count = await _ramp(base_url, queries, user_id, c, reqs)
@@ -215,6 +227,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--reqs", type=int, default=200, help="每档请求数（默认 200）")
     parser.add_argument("--user", default="u_admin", help="压测用户（默认 u_admin 全权限）")
     parser.add_argument(
+        "--queries",
+        default=None,
+        help="query 集 golden 路径（逗号分隔）。默认 smoke+grep_smoke（易查询上界）；"
+        "传真实分布 golden 得 DoD 级 p95 证据",
+    )
+    parser.add_argument(
         "--gate-p95",
         type=float,
         default=None,
@@ -224,8 +242,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     concurrencies = [int(x.strip()) for x in args.concurrency.split(",")]
+    query_paths = (
+        [Path(p.strip()) for p in args.queries.split(",")] if args.queries else None
+    )
     try:
-        results = asyncio.run(_run(args.base_url, concurrencies, args.reqs, args.user))
+        results = asyncio.run(
+            _run(args.base_url, concurrencies, args.reqs, args.user, query_paths)
+        )
     except (ConnectionError, OSError) as e:
         print(
             f"基础设施不可达：{type(e).__name__}: {e}。检查 retrieval 服务是否在线。",

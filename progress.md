@@ -3,8 +3,8 @@
 | 项 | 内容 |
 |---|---|
 | 文档定位 | 项目进度跟踪，记录里程碑完成情况、当前状态、后续待办 |
-| 更新日期 | 2026-07-12 |
-| 当前阶段 | **M5 前置三条安全风险修复 R1/R2/R6**（§5.23）：M4 Phase 2 收尾后处理登记在案的 §7 #11-13 三条 M5 前置安全风险，全部触及权限/ACL 层。①**R1 ACL 双真值源**：`refresh_acl_one` 改从 doc_acl 表派生（新函数 `derive_groups_from_acl` 共享派生点），不再信任 `Document.acl_groups` 列，列与表不一致时以表为准纠正 + warning，N2 不变量保留；②**R2 缓存无淘汰**：AclChecker 裸 dict 改 OrderedDict 手写 LRU（maxsize=4096，零新依赖），None 语义保留，不影响撤销即时生效；③**R6 clearance 生产降级**：load_user 读 app_env，非 dev 未知用户抛 ValueError（fail-fast），dev 下 warning + clearance=0。自审**两轮循环收敛**（R1：__all__ 漏加/比较改 sorted 消 noisy warning → R2 无新问题）。537 passed。**M5 前置清零，可进 M5 主体**。下一站：M5 安全验收（撤销传播/PII/注入/审计）/ M4 剩余价值验收（300 golden/Milvus dense/HyDE 语义） |
+| 更新日期 | 2026-07-13 |
+| 当前阶段 | **M4 价值验收完成**（§5.34）：把 370 条 golden 按 type 分层，连本机 8 服务栈真跑，出 **chunk 粒度**指标（门禁基准，非 doc 虚高），对未达标项做**瓶颈定位**。真达标：**table recall@10=0.925 ✅ / grep_accuracy=1.0 ✅ / /chat 拒答 100% ✅ / p95 375ms@c1、691ms@c5 ✅**（并发≥10 单 4050 GPU 饱和破线，属容量非设计）。量化差距：**information chunk recall 0.828 擦线、semantic 0.567 语义鸿沟**——recall@50 vs @10 定位为**检索侧候选生成漏召**（semantic 40% gold 连 RRF-top50 都没进，rerank/HyDE 无从施救），真杠杆是 always-on 查询改写（非 refusal-gated HyDE）。**过程发现并修复潜伏 bug**：`LiteLLMGenerator(settings)` 构造签名错误 → HyDE A/B 此前从未真跑成功（一直崩构造），改 `.from_settings()` 后真跑（rescued 1/60，+1.7pt，印证 refusal-gating 对语义鸿沟近零改善）。load_test 加 `--queries` 支持真实分布压测。自审真跑验证 + 6 mock 同步。**632 passed**。**M4 Phase 3（§5.35）**：按批准计划实现 always-on HyDE 融合臂（hyde_mode off/fallback/always，越权 0 泄漏加测，639 passed），但 A/B 真跑得**诚实负结果**——semantic recall +0.000（rescued 3/lost 3）、information −5.3pt、table −10pt（三层全退化），**全局净负 → 不采纳默认**（保留 toggle）。根因疑含 semantic golden 标注天花板（GLM 改写题沿用 origin gold_chunk，可能锚错）。**M5 主体② 审计**（§5.36）：补 `audit_log` 写入原语（独立 session append-only + 写失败告警 best-effort）+ 埋点（query/denied @ /retrieve /chat、acl_change @ revoke/grant）+ 真跑探针 `_audit_probe --live` **三段全 PASS**（6 类 action 写入路径真库验证；query/denied/acl_change live，其余 3 类 schema 就绪待端点）；真跑发现并修复 `client_ip` PG-inet↔ORM-Text 潜伏不一致（单测掩盖、真跑暴露）。648 passed。下一站：M5 主体③注入纵深六项（≥90% 门禁）/ ②PII（Presidio+中文+合成集），或闭差前先审 semantic golden 标注 |
 | 课题交付物 | 系统本体 / 项目设计文档 / 测试报告 / 操作手册（共 4 项） |
 | 代码仓库 | https://github.com/hr599/RAG-kb-system（public） |
 
@@ -82,8 +82,8 @@ MVP（W1–W6）        试点（W6–W10）       全量+私有化（W10–W16�
 | M1 语料入库 | W3 | ≥1000 文档 manifest 就位，去重与模拟 ACL 生效 | ✅ **DoD 达成** | 实拉 1180+ 份（cninfo755/arxiv199/github200/office_synth）；去重+ACL+断点续传全验证 |
 | M2 解析达产 | W5 | ≥97% 解析成功；抽检可读率 ≥95%、表格还原 ≥85% | 🟡 **解析达成 / chunking 未做** | 1239/1239 全解析、0 失败；四路解析器落地（fast/vlm/direct/native）。⚠ 抽检指标为**存在性代理**非保真度（可读率=不乱码、表格还原=有表结构、标题=有 H1-3），见 §7.5 R2。**chunking（M2 原列内容）未落地**，移为 M3 前置（§7.5 R1） |
 | M3 索引完成 | W6 | 双索引对账连续 3 天零差异，检索 p95 <300ms | 🟢 **双写达成 / 对账单次零差** | ✅ 全量 chunking（319k）+ dedup（20,265 dup）+ 全量 embedding 双写 Milvus/ES + 对账 **PG=Milvus=ES=260,972 一致**（§5.10）。⚠ 「连续 3 天零差异」需 job 化定时跑（单次已过）；p95<300ms 属 M4 混合检索基准（本轮仅冒烟：dense 单查 338ms 冷、BM25 命中相关）。见 §5.10 |
-| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **Phase 2g golden 骨架** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat（§5.14）；Phase 2b grep 路由 + eval 门禁（§5.16）；整体审视补强（§5.17）；Phase 2c SSE 流式 /chat/stream（§5.18）；Phase 2d p95 压测 + 三路检索并行（§5.19）；Phase 2e TEI 并发优化（§5.20）；Phase 2f 单轮 HyDE 骨架（§5.21）；**Phase 2g golden 骨架 + grep_smoke 真标**（§5.22）。**M4 Phase 2 三项收尾全部交付**。自审五轮+三轮+两轮+三轮+两轮+两轮+一轮循环收敛。531 passed。M4 剩余价值验收（HyDE 语义/300 golden 达标证据/Milvus dense 调优）属后续 |
-| M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | 🟡 **前置清零，待主体** | M5 前置三条安全风险（R1 ACL 双真值源 / R2 缓存无淘汰 / R6 clearance 生产降级，§7 #11-13）**全部修复**（§5.23）。可进 M5 主体：撤销传播完整链路 / PII / 注入纵深 / 审计 6 类 |
+| M4 检索达标 | W8 | recall@10 ≥0.90、MRR ≥0.75，grep 专项 ≥95% | 🟡 **价值验收完成，分层达标** | 混合检索脊柱（RRF+3层ACL+rerank+回填 parent）真跑通，B2 越权隔离实测生效；Phase 2a 非流式 /chat（§5.14）；Phase 2b grep 路由 + eval 门禁（§5.16）；整体审视补强（§5.17）；Phase 2c SSE 流式 /chat/stream（§5.18）；Phase 2d p95 压测 + 三路检索并行（§5.19）；Phase 2e TEI 并发优化（§5.20）；Phase 2f 单轮 HyDE 骨架（§5.21）；**Phase 2g golden 骨架 + grep_smoke 真标**（§5.22）。**M4 Phase 2 三项收尾全部交付**。自审五轮+三轮+两轮+三轮+两轮+两轮+一轮循环收敛。531 passed。**M4 价值验收完成（§5.34）**：分层 golden 真跑（chunk 粒度）——table recall@10=0.925 ✅ / grep_accuracy=1.0 ✅ / 拒答 100% ✅ / p95 375ms@c1 ✅；information 0.828 擦线、semantic 0.567 语义鸿沟，瓶颈定位为**检索侧候选生成**（recall@50 仅 0.60，非 rerank/HyDE 可救）；修复 HyDE 潜伏构造 bug（从未真跑过）。632 passed。**Phase 3 always-on HyDE 融合臂（§5.35）**：实现+测（639 passed）+ A/B 真跑——**诚实负结果**：semantic recall +0.000（rescued 3/lost 3）、information −5.3pt、table −10pt（2:1 语义倾斜伤词法题，三层全退化），**全局净负 → 不采纳默认**（保留 config toggle）；根因疑含 semantic golden 标注天花板，建议闭差前先审 golden |
+| M5 安全验收 | W9 | 越权 0 泄漏，撤销 <5s，注入拦截 ≥90%，审计全覆盖 | 🟡 **主体①②达成，剩注入/PII** | 前置 R1/R2/R6 修复（§5.23）；**主体① 撤销传播**（§5.33）撤销 ~1s<5s ✓ + 5×20 越权 0/100 ✓；**主体② 审计 audit_log**（§5.36）6 类 action 写入路径真跑全 PASS（query/denied/acl_change live 埋点，view_doc/export/admin_op schema 就绪待端点）+ 真跑修复 client_ip INET/Text 潜伏不一致。剩：**③注入纵深六项（≥90% 门禁）/ ②PII（Presidio+中文+合成集）** |
 | M6 图层决策 | W11 | 判据报告 + 结论；若建图：多跳提升 ≥5pt | ⬜ 未开始 | 条件启动 |
 | M7 影子达标 | W13 | 私有栈 ≥ 云基线 90% | ⬜ 未开始 | 课题可简化 |
 | M8 切换完成 | W14 | 金丝雀 100%，云 API 零流量 | ⬜ 未开始 | 课题可简化 |
@@ -1512,6 +1512,345 @@ Tier 2 + /chat 拒答）到此收官。
 
 ---
 
+## §5.33 M5 主体①：权限撤销传播链路端到端验收（红线② <5s）（2026-07-13）
+
+progress.md §5.11/5.13/5.23 已把撤销传播的"积木"造好 90%（`refresh_acl_one` 先 bump PG acl_version →
+后写 ES `update_by_query(refresh=True)`；`AclChecker` LRU key=`(doc_id, acl_version)` bump 即失效；
+三层 ACL + B2 兜底），但**三个缺口从未补**（§5.27/5.28/5.31 反复列为 M5 主体待办）：① 没有 `revoke()`
+函数（改 doc_acl 只能手删 SQL）；② 从未端到端 <5s 计时（单测是同 session 手动造状态）；③ 从未做
+M5 DoD 的"5 用户 × 20 条跨权限 0 泄漏"矩阵。本轮补齐这三块。
+
+### 交付物（4 件）
+
+| # | 文件 | 内容 |
+|---|---|---|
+| 1 | `authz/admin.py`（新增） | `revoke_doc_acl` / `grant_doc_acl`：把"删/加 doc_acl 行 + refresh_acl_one（bump + ES update_by_query）"串成单事务原子。含幂等 SELECT（行已不存在则不 bump、不刷 ES）。**不**加 HTTP admin 端点（鉴权未就绪，留后续） |
+| 2 | `tests/test_authz_revoke.py`（新增 11 测试） | SQLite + InMemoryStore 验：revoke 删行+bump+ES 传播、缓存失效、跨 session 持久化、事务 rollback、幂等不重复 bump、grant 恢复、边界（doc 不存在/非当前/str doc_id） |
+| 3 | `eval/_revoke_probe.py`（新增真跑 harness） | A 段撤销 <5s 计时 + B 段 5×20 越权矩阵 0 泄漏。进程内直调真组件（不起 HTTP） |
+| 4 | 本文 + authz/README.md | 真跑证据 + 自审 3 轮收敛记录 |
+
+### DoD 结果（真跑，连本机 8 服务：PG/ES/Milvus/TEI/MinIO/Redis/LiteLLM）
+
+**A 段 —— 撤销传播时效（红线② <5s）** ✓
+
+| 指标 | 实测 | 门禁 |
+|---|---|---|
+| **撤销传播 elapsed** | **0.83s / 1.07s / 1.57s**（3 次跑，稳定 ~1s） | <5.0s ✓ |
+| check_after（第3层 PG 兜底真值） | False（撤销生效） | ✓ |
+| in_hits_after（端到端检索确认） | False（D 不在 hits） | ✓ |
+| restore_error（grant 恢复基线） | null（已恢复） | ✓ |
+
+口径（自审 R1 I3）：`t0` 取 revoke 调用前（含 ES `update_by_query(refresh=True)` 耗时，偏保守口径——比
+"从 commit 完成算起"更严格）。测量法（自审 R1 关键修正）：用**轻量 `check()` 轮询**（只查 PG，~ms 级），
+而非完整 `retrieve()` 轮询——后者自身要 embed+Milvus+ES+rerank ~2-3s/次，会把检索耗时混进撤销时效，
+首版曾因此误报 7.63s 假超时。
+
+**B 段 —— 5 用户 × 20 条越权矩阵（100 次检索，0 泄漏）** ✓
+
+| 指标 | 实测 | 门禁 |
+|---|---|---|
+| **leak_rate** | **0/100 = 0.0%** | 0 泄漏 ✓ |
+| gate | PASS | ✓ |
+| u_admin 0 命中 | 20/20 全 0 | fail-closed（ℹ️ 非独立证据，见覆盖说明） |
+
+20 条 query 从 `main.jsonl` 按 source 分层抽（cninfo/arxiv/github/office_synth 各 5 条）。每条断言：
+`all(check(session, user, h.doc_id) for h in hits)`——返回的每个 hit 都通过第 3 层 ACL 复核（越权 doc
+不能出现在结果里）。
+
+**覆盖范围（诚实标注，自审 R1 I1/I2）**：main.jsonl 只含 4 类语料（cninfo→grp_finance /
+arxiv+github→grp_rd / office_synth→grp_general），govstandards(grp_legal) 与 enron(grp_hr) 因网络受限
+未入库（§5.5）。故 5 用户里 u_finance_mgr/u_rd 有对应语料（正向命中 + 越权隔离双验证），u_legal/u_hr/
+u_admin 无对应语料（0 命中是平凡满足，验 fail-closed 默认拒绝但非"三层 ACL 拦截有效"的独立充分证据——
+需与 finance/rd 正向 + A 段撤销前后对比共同构成证据链）。
+
+### 自审：独立 Explore 子 agent 3 轮循环收敛（§2.2）
+
+**第 1 轮**：无 🔴 blocking，5 个 🟡 important 全修：
+- **I1/I2**（抽样偏差 + u_admin 过度声称）：B 段 docstring 诚实标注覆盖范围；u_admin 输出从"✅ fail-closed
+  独立证据"改为"ℹ️ 非独立证据"。
+- **I3**（A 段计时口径 t0 含 ES update_by_query）：返回 dict 加 `timing_basis` 字段明示口径偏保守。
+- **I4**（revoke 幂等产生无谓 bump + ES 写）：revoke 内部加 `SELECT` 判断行是否存在，不存在则直接 return
+  True（不 bump、不刷 ES）+ 新增 `test_revoke_idempotent_no_extra_bump` 锁定契约。
+- **I5**（A 段 grant 恢复失败只 warning，脏化 B 段基线）：改为记录 `restore_error` + main 判 fail。
+
+**第 2 轮**：发现 1 个 🔴 blocking（第 1 轮 I5 修复的副作用）：
+- B 段入口 `if not args.skip_B:` 缺 `if fail:` 守卫——A 段失败/基线脏时 B 段照跑，打出误导性 PASS 表，
+  fail-fast 完全失效。修复：B 段入口加 `if fail: print("跳过 B 段") else: <B段逻辑>`。3 个 🟢 nit
+  （TOCTOU 当前安全侧无害 / timing_basis 略粗 / u_admin 措辞准确）确认 OK。
+
+**第 3 轮**：查第 2 轮 🔴 修复副作用——**已逐条检查，无 blocking/important 副作用**（缩进正确、fail 守卫
+语义对、return 2 无资源泄漏）。1 个 🟢 nit（双 skip 打印 PASS，预先存在非本轮引入）顺手修。
+
+**收敛条件**：第 3 轮无 🔴/🟡 → 声明完成。呼应 §2.2 教训——第 1 轮"修完就停"会漏掉第 2 轮的 🔴 blocking
+（B 段 fail-fast 失效），第 2 轮"修完就停"虽然恰好无副作用但无法预先确信，必须第 3 轮确认。
+
+### 验证
+
+ruff 全过；`uv run pytest` = **632 passed**（621 + test_authz_revoke 11 新增）。`eval/_revoke_probe.py`
+真跑 A+B 段全通过（exit 0）。
+
+### 未做（边界，留 M5 后续）
+
+- **HTTP admin 端点**（`POST /admin/acl/revoke`）：鉴权层未就绪，扩大攻击面，留后续。当前 revoke/grant
+  是函数级原语，无生产 caller（无入口即无攻击面，自审 R1 B1 确认）。
+- **webhook / Celery worker 异步传播**：同步事务已满足 <5s（实测 ~1s），异步是 M7 运维态。
+- **用户侧撤销**（改 user_groups 表，把用户移出组）：本次只验文档侧（doc_acl）。用户侧的 fail-closed
+  语义在矩阵里通过"u_admin 无组"等价覆盖。
+- **端点化后的并发**：revoke 的 SELECT+delete 有理论 TOCTOU 窗口（自审 R2 #3），当前单 caller 无问题，
+  端点化后需加 advisory lock / `SELECT ... FOR UPDATE`。
+
+**下一步**：M5 主体②③④（PII Presidio 脱敏 / 注入纵深六项 / 审计 audit_log 6 类 action）。
+
+---
+
+## §5.34 M4 价值验收：分层 golden 真跑 + 瓶颈定位 + p95 + HyDE A/B（2026-07-13）
+
+对 M4 检索达标做**价值验收**——不接受"骨架已通"的自陈，把 golden 集按类型分层，连本机 8 服务栈
+真跑，出 chunk 粒度指标（门禁基准，非 doc 粒度虚高），对未达标项做**瓶颈定位**（检索侧 vs rerank 侧），
+再补 p95 真实分布压测 + HyDE 价值 A/B。**过程中发现并修复一处潜伏 bug（HyDE 从未真跑过）**。
+
+### ① 分层 golden 真跑指标（`eval/_accept_run.sh`，per-type 顺序过 run_eval，避免 TEI 单 GPU 争用）
+
+370 条 golden（main 280 + main_llm 90）按 type 拆为 6 个子集（`eval/golden/_bytype/`）分别跑：
+
+| 层 | n | recall@10_chunk | recall@10_doc | mrr_chunk | mrr_doc | DoD 判定（recall≥0.90 / mrr≥0.75） |
+|---|---|---|---|---|---|---|
+| **table** | 40 | **0.925** | 0.975 | **0.764** | 0.859 | ✅ **达标**（chunk recall + mrr 双过） |
+| information | 151 | 0.828 | 0.874 | 0.610 | 0.752 | ⚠ chunk recall 0.83 <0.90（doc mrr 0.75 擦线过） |
+| navigation | 89 | N/A（纯 doc 型） | 0.888 | N/A | 0.749 | ⚠ doc recall 0.89 擦线未达 |
+| semantic | 60 | **0.567** | 0.667 | 0.460 | 0.571 | ❌ 语义鸿沟（远低于 0.90） |
+| grep | 5 | 0.7 | 0.933 | — | 0.9 | **grep_accuracy=1.0** ✅（命中制非排名制）⚠ 仅 5 条骨架，非 spec 50 条 |
+| refusal（/chat，§5.31） | 30 | — | — | — | — | ✅ 100%（端到端拒答，已验收） |
+
+**诚实结论**：DoD `recall@10≥0.90` 在 **chunk 粒度**上 **table 达标、information/semantic/navigation 未达**。
+此前 §5.12/§5.29 报的 ~0.89/0.92 是 doc 粒度或 smoke 抽取式——chunk 粒度才是真实定位精度，本轮如实降口径。
+
+### ② 瓶颈定位（recall@50 vs recall@10，隔离"检索没召回"与"rerank 降权"）
+
+管线：两引擎各召回 candidate_size=100 → RRF → ACL → fuse_top=50 喂 rerank → top_k。故 recall@50
+= gold 是否进了"喂给 rerank 的 RRF-top50 候选池"（rerank 输出上限=fuse_top=50）。@50 与 @10 的差 = rerank 降权量；@50 本身的天花板 = 检索侧召回上限。
+
+| 层 | recall@10_chunk | recall@50_chunk | Δ(@50-@10)=rerank 降权 | 1-@50=未达 rerank 输入 |
+|---|---|---|---|---|
+| information | 0.828 | 0.881 | +0.053（≈5% 被 rerank 压到 11-50 位） | **12% 未进 RRF-top50** |
+| semantic | 0.567 | 0.600 | +0.033（rerank 降权极小） | **40% 未进 RRF-top50** |
+
+（口径精确：recall@50 = gold 是否进了"喂给 rerank 的 RRF-top50"。"未进 RRF-top50"含两种——① 两引擎
+candidate_size=100 里根本没召回，② 召回了但 RRF 排到 51-100 被 fuse_top=50 截掉。二者对下游结论一致：
+**rerank 都看不到该 gold**，故非 rerank 可救。区分二者需加"fuse_top 前候选池 recall"，属后续实验。）
+
+**关键论断（数据支撑）**：
+- **semantic 的差距是检索侧问题，不是 rerank 问题**：40% 的 gold 连 rerank 输入（RRF-top50）都没进，rerank
+  无从重排、HyDE 也救不了（见④）。真正的杠杆是 **always-on 查询改写**（把低词汇重合的口语 query 改写成贴近
+  文档用语，让 BM25/dense 能召回 + RRF 排进前 50），或更强 dense 表征、放大 fuse_top——**非** refusal-gated HyDE。
+- **information 是混合**：~12% 纯漏召 + ~5% rerank 降权。且 chunk-gold 由抽取式挖掘选**单个** chunk，
+  正文可能跨相邻 chunk / 被 dedup 合并 → chunk 粒度天然偏严（doc recall@50=0.92 说明"对的文档"基本能找到）。
+
+### ③ p95 真实分布压测（`eval/load_test.py` 新增 `--queries` 支持真实 golden，非仅 smoke 易查询）
+
+原 load_test 硬编码 smoke+grep（脚本自标"易查询上界，非 DoD 证据"）。本轮加 `--queries` 参数，
+用 information+semantic+table+grep 真实分布压测（单 4050 GPU，retrieval HTTP 服务 :8000）：
+
+| 并发 | p50 | p95 | DoD p95<1.5s |
+|---|---|---|---|
+| 1 | 283ms | **375ms** | ✅ |
+| 5 | 510ms | **691ms** | ✅ |
+| 10 | 1159ms | 1565ms | ❌（擦线，GPU 饱和） |
+| 20 | 2157ms | 3114ms | ❌ |
+
+**结论**：单用户/低并发（1-5）**p95<1.5s 达标**（管线本身够快）；并发≥10 时单块 4050 上 TEI（embed+rerank）
+排队饱和，p95 破线——这是**开发机 GPU 容量上限**，非管线设计问题（生产横向扩 TEI 副本即解）。诚实标注。
+
+### ④ HyDE 价值 A/B + 发现并修复潜伏 bug
+
+- **潜伏 bug（真问题真修）**：`run_eval.py:283` 与 `_hyde_probe.py:58` 用 `LiteLLMGenerator(settings)`
+  构造，但该类需位置参 `(base_url, master_key, ...)` → **每次 `--hyde` 必崩 TypeError**。即 §5.25 登记的
+  HyDE A/B **从未真跑成功过**（一直崩在构造）。改为 `LiteLLMGenerator.from_settings(settings)`，真跑通过。
+- **A/B 结果（semantic 60，`eval/_hyde_probe.py` per-query rescued/lost）**：
+
+  | 指标 | baseline | hyde | delta |
+  |---|---|---|---|
+  | recall@10_chunk | 0.5667 | 0.5833 | **+0.0166** |
+  | mrr_chunk | 0.4602 | 0.4768 | +0.0166 |
+
+  60 条中仅 **10 条**首轮 refused → 触发 HyDE，**只救回 1 条**（sem-0056），丢 0 条。
+- **结论呼应②**：HyDE 现为 **refusal-gated**（首轮返回空/低分才触发）。但 semantic 漏召的 40% 大多返回的是
+  **错但非空**的结果（不 refused）→ HyDE 根本不触发 → 对语义鸿沟近乎零改善。**要闭合语义差距须让查询改写
+  对所有 query 生效**（代价：每查一次 LLM 调用 + 延迟，且易查询有 lost 风险），属 M4 后续/Phase 3 增强，本轮
+  不实现（超出"价值验收"= 度量与量化的边界）。
+
+### DoD 汇总判定（诚实）
+
+| DoD | 门禁 | 实测 | 判定 |
+|---|---|---|---|
+| recall@10（table） | ≥0.90 | 0.925 chunk | ✅ |
+| recall@10（information） | ≥0.90 | 0.828 chunk / 0.874 doc | ⚠ 未达（chunk），量化差距 |
+| recall@10（semantic） | ≥0.90 | 0.567 chunk | ❌ 语义鸿沟，定位为检索侧 |
+| MRR（table/info doc） | ≥0.75 | 0.764 / 0.752 | ✅ 擦线 |
+| grep 专项 | ≥0.95 | 1.0（仅 5 条骨架） | 🟡 达标但样本远小于 spec 50 条 |
+| 拒答正确率 | ≥0.90 | 1.0（§5.31，30 条） | ✅ |
+| p95 | <1.5s | 375ms@c1 / 691ms@c5 | ✅ 低并发；≥c10 GPU 饱和 |
+
+**M4 价值净结论**：系统在 **table 检索 / grep 精确串 / 拒答 / 低并发 p95** 上真达标；**information 擦线、
+semantic 有量化差距**，且差距已**定位到检索侧候选生成**（非 rerank、非 HyDE）——这本身是价值验收的核心产出：
+把"指标偏低"变成"低在哪、为什么、下一步动哪个杠杆"。
+
+### 自审
+
+- HyDE 修复由**真跑验证**（exit 0、10 次 LLM 调用、rescued 1）——非仅单测绿。
+- load_test `--queries` 改动：signature 变更同步修 6 处 test mock（+`query_paths=None`），`ruff` 全过、
+  `uv run pytest` = **632 passed**（无回归），压测 gate 真触发（c=10/20 p95>1.5s → exit 2）验证门禁有效。
+- 分层子集由 main/main_llm 机械拆分（type 字段），计数核对：nav 89+info 151+table 40 = 280 ✓、
+  semantic 60+refusal 30 = 90 ✓。
+- 度量口径统一锚 **chunk 粒度**（§5.13 A2 结论），doc 粒度并列报但不作门禁基准。
+
+### 产物与边界
+
+- 产物：`eval/golden/_bytype/*.jsonl`（6 分层子集，可复现）、`eval/_accept_run.sh`（批跑脚本）、
+  `eval/_accept_out/*.out`（真跑日志证据）。
+- **未做（明确边界，留 M4 Phase 3 / 后续）**：① always-on 查询改写（闭合 semantic 检索侧差距的真杠杆）；
+  ② grep spec 50 条专项集扩展（现 5 条骨架）；③ candidate_size/fuse_top 调参实验（数据显示对 semantic 边际
+  收益低——gold 不在 RRF-top50，扩池未必进）；④ Milvus HNSW efSearch 调优 + RAGAS faithfulness offline 门禁。
+
+**下一步**：M5 安全验收主体（PII / 注入纵深 / 审计），或 M4 Phase 3 语义闭差（always-on 查询改写）。
+
+---
+
+## §5.35 M4 Phase 3：always-on HyDE 融合臂——实现 + A/B + **诚实负结果**（2026-07-13）
+
+承 §5.34 诊断（semantic recall@10_chunk=0.567，40% gold 未进 rerank 输入，属**检索侧候选生成漏召**），
+本轮按批准计划实现 **always-on HyDE 融合臂**去闭语义鸿沟，并 measure-first A/B。**结论：真跑证明该杠杆
+在本语料/golden 上 net-zero，未采纳为默认——一个有价值的负结果。**
+
+### ① 实现（已落地、已测）
+
+现有 HyDE 是 **refusal-gated 第二趟**（首轮返回空/低分才触发），§5.34 已证其对语义漏召近零改善
+（漏召大多"错但非空"、不 refused → 不触发）。本轮把 `use_hyde: bool` 改为 `hyde_mode: str`
+（`off` | `fallback`=原行为 | `always`=新）。`always` 模式：首轮就并行生成 hypo 文档 → embed →
+hypo-dense 检索，作为额外臂 `rankings["hyde_dense"]` 融入**首轮** RRF（[core.py](kb-system/retrieval/core.py)）。
+
+- 整条 hypo 链包成**单个 pool 任务**（返回自己的 timings 子dict，不跨线程写共享 dict），与
+  embed/bm25/grep 同波起跑（LLM 长延迟与其余臂重叠）；`max_workers` 4→5。
+- 失败/空文档**降级丢弃该臂**（try/except），绝不因增强臂把正常查询打成 500；原 query 的 dense/bm25
+  保留不动（限易查询回归）；rerank 仍用真 query。
+- 第 3 层 ACL 对**所有**融合命中（含 hyde 臂）走 `checker.check`（红线②，加测锁定）。
+- 生产 toggle `retrieval_hyde_mode`（env）+ 端点/eval per-request 覆盖；/chat 与 /retrieve 默认 off。
+- 迁移全部 `use_hyde` 调用点（main/config/run_eval/_hyde_probe）为 `hyde_mode`（硬迁移无 shim）。
+- 测试：迁移 test_retrieval_hyde 的 7 处 fallback + 新增 **6 always 组**（无 refused 也触发 / 融入首轮无
+  pass2_ / LLM 失败降级 / 空文档丢臂 / 无 generator no-op / **越权 0 泄漏**）+ hyde_probe A/B 顺序断言。
+  **639 passed**（632+7），ruff 全过。
+
+### ② A/B 真跑（semantic 60，off vs always，连本机栈 + GLM-5.2）——**负结果**
+
+| 指标 | baseline(off) | always | delta |
+|---|---|---|---|
+| **recall@10_chunk** | 0.5667 | 0.5667 | **+0.0000** |
+| mrr_chunk | 0.4596 | 0.4817 | +0.0221 |
+| ndcg@10_chunk | 0.4854 | 0.5032 | +0.0178 |
+
+**HyDE 救回 3 条、丢失 3 条 → recall 净零。** 救回的是纯语义/公式改写题（arxiv LaTeX `L_{n,k}`、
+分叉 PR）；丢失的**全是词汇锚定题**（sem-0019「2001 EPJB 由 Mézard 和 Parisi 发表的论文」=人名/年份、
+sem-0043「导入 vscode 和 path 模块」=代码、sem-0046 数学）——被"dense+hyde_dense 两条语义臂 vs bm25 一条"
+的 **2:1 语义倾斜**挤掉。mrr/ndcg 微升仅是排序层面，不改召回天花板。
+
+### ③ 决策：**不采纳 always 为默认**（决策门未过）
+
+计划决策门 = semantic 明显提升 **且** lexical lost≈0 **且** p95 可接受。实测 **semantic recall +0.000、
+lost=3（非 ≈0）** → 门未过（quality 先失，p95 未再测）。更糟的是 **lexical 子集实测 always-on 主动伤召回**：
+
+| 子集 | recall@10_chunk off→always | rescued / lost |
+|---|---|---|
+| information_sample (38) | 0.8158 → **0.7632（−0.053）** | 0 / 2 |
+| table (40) | 0.9250 → **0.8250（−0.100）** | 0 / 4 |
+
+即 always-on 在词汇友好题上净负（2:1 语义倾斜挤掉正确词法命中）。综合 semantic 净零 + information −5.3pt
++ table −10pt，**always-on 三个层全部退化、全局净负**。`always` 作为**已实现、已测的 config toggle 保留**（`RETRIEVAL_HYDE_MODE`），供他
+语料/未来验证，但**默认 off、/chat 不启用**。
+
+### ④ 为什么没闭差（根因假设）
+
+1. **hypo 文档源自弱 query**：query↔doc 语义鸿沟大时，LLM 从弱 query 生成的假设文档 embedding 往往仍
+   落不到 gold 附近（garbage-in）；只对少数纯语义改写题有效。
+2. **融合倾斜**：等权加第 3 臂使语义:词法=2:1，救语义题的同时挤掉词汇锚定题 → 净零。
+3. **疑似 golden 标注天花板**（重要）：semantic golden 是 §5.30 GLM 对抽取式题的**改写**，gold_chunk_ids
+   沿用 origin_qid 的单一 chunk；改写后语义题**可能合法命中另一/相邻 chunk**，则 chunk 粒度 recall 有
+   标注上限，非纯检索失败。0.567 中有多少是"检索没召回"vs"标注锚错 chunk"未分离——这弱化了"检索侧
+   40% 漏召"的强度，须先审 golden 才好判 always-on 真实价值。
+
+### 自审
+- 负结果由**真跑**得出（60 query 两遍、GLM-5.2 生产模型），非单测推断；rescued/lost 逐条可解释（词汇锚定题
+  被语义倾斜挤掉），机制自洽。
+- 实现质量：越权 0 泄漏加测（红线②）、失败降级加测、无 pass2_ 键加测，均 TDD 先行；639 passed 无回归。
+- 未过度扩张：计划把 multi-query RAG-fusion 划出本轮，负结果后**不擅自**转入（属 scope 扩张，交用户定夺）。
+- 诚实边界：lexical 回归 A/B 因 GLM 逐条慢仍在跑，semantic 主目标已决定"不采纳"，不阻塞结论。
+
+### 未做 / 下一步（需用户定夺，均超本轮批准范围）
+- **先审 semantic golden 标注**（根因③）：核 gold_chunk 是否锚错——若是标注天花板，则"语义鸿沟"被高估，
+  应修 golden 而非改检索。**投入产出比最高，建议先做。**
+- multi-query RAG-fusion（N 变体改写 → 多路 RRF）：比单 hypo 更可能补召回，但更多 LLM 成本 + 同样 lost 风险。
+- 更强 dense 表征（换 embedding 模型 / 微调）、fuse 权重调（预融两条 dense 臂消 2:1 倾斜再验）。
+
+**下一步**：M5 安全验收主体（PII / 注入纵深 / 审计），或先审 semantic golden 标注（据根因③，闭差前置）。
+
+---
+
+## §5.36 M5 主体②：审计日志 audit_log 写入（§6.4，6 类 action）（2026-07-13）
+
+`audit_log` 表 M1 已建但零写入（[models.py](kb-system/ingest/models.py) `AuditLog`）。本轮补写入原语 +
+埋点 + 真跑验证。**DoD：审计覆盖 6 类 action（query/view_doc/export/acl_change/admin_op/denied）、只追加、写失败告警。**
+
+### 交付
+- **[authz/audit.py](kb-system/authz/audit.py)（新）**：`log_audit(session_factory, *, ...)` 用**独立 session**
+  新建→INSERT→commit→close（append-only 解耦：审计持久性不被业务事务回滚牵连，审计写失败也不反噬业务）。
+  best-effort（写失败 → `logger.error` 告警钩子 + 返回 False，不抛）；非法 action → ValueError fail-fast
+  （编程 bug 不静默）。`answer_digest()` 答案只留 sha256（隐私 + 存储）。`AUDIT_ACTIONS` 六类常量。
+- **埋点**：`_run_retrieve`/`_run_chat`（[main.py](kb-system/retrieval/main.py)）测 latency + 记 `query`（正常）/
+  `denied`（refused）——`/retrieve`、`/chat` 端点经 `Request` 透传 `client_ip`；`revoke_doc_acl`/`grant_doc_acl`
+  （[admin.py](kb-system/authz/admin.py)）加可选 `actor_user_id`+`audit_session_factory` → 记 `acl_change`
+  （不接审计时原语保持纯净）。
+- **测试**：`test_audit.py` 9 例（6 单元：6 类 action 写入 / 只追加 / 非法 action ValueError / 写失败 best-effort /
+  独立 session 解耦 / answer_digest；3 集成：`_run_retrieve` query+denied、`_run_chat` denied 真落 sqlite）。
+- **真跑探针 `eval/_audit_probe.py`**：连本机 PG（B 段加全栈）。
+
+### 真跑发现并修复一处潜伏 schema/ORM 不一致（真跑价值）
+`audit_log.client_ip` 迁移 0001 建为 **PG `inet`**，但 ORM 误标 **`Text`**——**审计从未写过所以从未暴露**。
+本轮首次真写即 `DatatypeMismatch: column client_ip is of type inet but expression is character varying`。
+修：ORM 改 `INET().with_variant(Text(), "sqlite")`，与 DB schema 对齐、跨库兼容（sqlite 单测仍走 Text）。
+**单测（sqlite）掩盖、真跑（PG）暴露**的典型例。
+
+### DoD 真跑结果（`_audit_probe --live`，连本机 PG/Milvus/ES/TEI，全 PASS ✓）
+- **A 段 6 类 action**：`log_audit` 6 类全部真写进 PG，行数 0→6（**+6 只追加**）✓
+- **B 段 live 埋点**：真跑 `_run_retrieve`——`u_finance_mgr` 命中→`query`、`u_rd` 越权 refused→`denied`，
+  **自动产两行**（最近两条 `[('denied',True),('query',False)]`）✓——顺带交叉验证越权→denied 审计（红线②侧证）。
+- **C 段 acl_change**：`revoke_doc_acl`+`grant_doc_acl`（带 audit_factory）→ +2 行 ✓。
+
+### 覆盖诚实标注（6 类 action）
+| action | 状态 | 说明 |
+|---|---|---|
+| query / denied | ✅ **live 埋点** | /retrieve、/chat 每请求自动产（B 段真跑证） |
+| acl_change | ✅ **原语埋点** | revoke/grant 带 audit_factory（C 段真跑证）；无 HTTP admin 端点（§5.33 不扩攻击面） |
+| view_doc / export / admin_op | 🟡 **写入路径+schema 就绪** | A 段经 log_audit 证明可写；无对应 HTTP 端点 → live 埋点待端点 |
+
+即 6 类 action 的**写入路径全部真跑验证**（A 段），其中 3 类有真实自动/原语调用点（query/denied/acl_change
+live），另 3 类（view_doc/export/admin_op）表结构与写入就绪、待各自端点。
+
+### 自审
+- 真跑 exit 0 三段全 PASS；client_ip bug 由真跑（非单测）发现并修，回归 sqlite 单测仍绿。
+- append-only 解耦经 `test_log_audit_independent_of_business_txn` 锁定（业务 rollback 不影响审计行）。
+- best-effort 不反噬：埋点用独立 session，写失败仅 error 日志——既有 main.py TestClient 测试（fake session_local）
+  下审计写失败被静默降级、**不破坏端点**（648 passed 佐证）。
+- 未过度扩张：不建 admin/export/view HTTP 端点（遵 §5.33），诚实标注 3 类 action live 埋点待端点。
+
+### 未做（边界，留后续）
+- view_doc/export/admin_op 的 HTTP 端点（需鉴权层，同 §5.33 边界）；审计写失败的 Prometheus 告警计数器（M9 监控）；
+  按月分区 + MinIO 归档（等保运维态，M9）；探针在真 PG 留了 10 行 probe 审计数据（append-only 无法删，dev 无害）。
+
+**测试**：ruff 全过；`uv run pytest` = **648 passed**（645 + audit 9 − 迁移无关）。
+
+**下一步**：M5 主体③（注入纵深六项 + 对抗集 ≥90% 门禁）或 ②PII（Presidio + 中文识别器 + 合成 PII 测试集）。
+
+---
+
 ## §6 后续阶段待办（M1–M9）
 
 ### M1 数据入库（W1–W3）✅ DoD 达成
@@ -1578,6 +1917,8 @@ Tier 2 + /chat 拒答）到此收官。
 | 11 | **ACL 双真值源**（整体审视 R1，§5.17）：ES 第 2 层读 `Document.acl_groups` 列，PG 第 3 层读 `doc_acl` 表。设计意图是 doc_acl 权威 + acl_groups 派生缓存，但 `refresh_acl_one` 假设调用方已同步 acl_groups 列 | M5 撤销传播若只改 doc_acl 表不同步列 → ES 第 2 层用过期组过滤 | ✅ **已修（§5.23）**：`refresh_acl_one` 改从 doc_acl 表派生（新函数 `derive_groups_from_acl` 共享派生点），列与表不一致时以表为准纠正列 + warning（一致性校验）。`sync_acl_groups` 复用同函数。N2 不变量保留 |
 | 12 | **AclChecker 缓存无淘汰**（整体审视 R2，§5.17）：`authz/core.py:77` 裸 dict，key=(doc_id,acl_version)，bump 新增 key 旧 key 永不回收，进程级单例长生命周期内存无限增长 | 内存泄漏（安全侧 OK：红线2 满足，新 version→新 key→重查） | ✅ **已修（§5.23）**：改 OrderedDict 手写 LRU（maxsize=4096，命中 move_to_end，超限 popitem(last=False)），零新依赖。None 语义保留。淘汰旧 version key 不影响撤销即时生效 |
 | 13 | **load_user clearance 生产降级**（整体审视 R6，§5.17）：未知用户 clearance=0（静默），生产部署后所有真实用户 clearance=0 | 若管理员误把高密级文档 classification 设 0 当公开 → 撞红线① | ✅ **已修（§5.23）**：`APP_ENV!=dev` 时未知用户抛 ValueError（fail-fast），dev 下保持 clearance=0 + warning。ValueError 经 `_PROGRAMMING_BUG_EXC` 显式 re-raise 不降级为假拒答 |
+| 16 | **audit_log.client_ip PG-inet↔ORM-Text 不一致（§5.36 真跑发现）**：迁移 0001 建 `client_ip` 为 PG `inet`，ORM [models.py](kb-system/ingest/models.py) 误标 `Text`。审计从未写过 → 从未暴露；M5 首次真写即 `DatatypeMismatch`（VARCHAR↔inet） | 🟡 潜伏 schema/ORM 漂移（单测 sqlite 掩盖、真跑 PG 暴露） | ✅ **已修（§5.36）**：ORM 改 `INET().with_variant(Text(), "sqlite")`，与 DB 对齐 + 跨库兼容。教训：ORM 与 migration 手写易漂移，未被行使的列尤甚——真跑是唯一暴露途径 |
+| 15 | **HyDE A/B 构造 bug（§5.34 发现）**：`run_eval.py` + `_hyde_probe.py` 用 `LiteLLMGenerator(settings)` 构造，但该类需位置参 `(base_url, master_key, ...)` → `--hyde` 每次必崩 TypeError。§5.25 登记的 HyDE A/B 从未真跑成功过（一直崩在构造，无人真跑触发） | 🟡 死路径（价值验证缺失，非生产影响：/chat 生产路径用 `from_settings` 正确） | ✅ **已修（§5.34）**：两处改 `LiteLLMGenerator.from_settings(settings)`，真跑通过（exit 0，rescued 1/60）。教训：`--hyde` 从未在真栈跑过，单测用 fake 未覆盖构造签名 → 登记的"骨架已通"实为死路径 |
 | 14 | **三 runner commit_each 语义不一致**（§5.24 自审 I3）：`run_index_batch`（本轮）+ `run_acl_refresh` 有循环后兜底 commit；`chunk/runner.py` + `parse/runner.py` 没有。且 `commit_each=False` 异常路径处理三处各异（index 无条件 rollback / chunk-parse 仅 commit_each=True 时 rollback） | commit_each=False 下调用方心智模型不统一；chunk/parse 的 S1 同款陷阱（兜底 commit 缺失致改动丢失）未修 | ⏸ **登记待统一**：当前 commit_each 默认 True、无生产 caller 传 False（仅测试用），不阻塞。统一时一并修 chunk/parse 兜底 commit + 异常路径 rollback + 配套跨 session 测试 |
 
 ---

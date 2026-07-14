@@ -31,7 +31,7 @@ from sqlalchemy import (
     Uuid,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, INET
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
@@ -198,7 +198,9 @@ class AuditLog(Base):
     answer_sha256: Mapped[str | None] = mapped_column(String(64))
     model: Mapped[str | None] = mapped_column(Text)
     latency_ms: Mapped[int | None] = mapped_column(Integer)
-    client_ip: Mapped[str | None] = mapped_column(Text)  # INET 在 sqlite 无对应，用 Text 兼容
+    # PG 列是 inet（migration 0001）；ORM 原误标 Text → 写入时 VARCHAR↔inet DatatypeMismatch
+    # （§5.36 真跑发现）。改 INET + sqlite Text 变体，与 DB schema 一致、跨库兼容。
+    client_ip: Mapped[str | None] = mapped_column(INET().with_variant(Text(), "sqlite"))
     denied: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
 
 

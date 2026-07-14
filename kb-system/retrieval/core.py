@@ -50,18 +50,25 @@ class RetrieveConfig:
     top_k: int = 8  # rerank 输出
     rerank_min_score: float = 0.3  # 低于此判拒答（仅置标志，文案在生成阶段）
     use_grep: str = "off"  # Phase 2b：grep 确定性路由（auto/off/on，见 grep_router）
-    use_hyde: bool = False  # Phase 2f：HyDE 二次检索（首轮 refused 时用假设向量重跑 dense）
+    # HyDE 模式（M4 Phase 3，§5.35）：
+    #   off      — 不用 HyDE（默认）
+    #   fallback — Phase 2f 行为：首轮 refused 才二次检索（用假设向量重跑 dense）
+    #   always   — 首轮就把 hypo-dense 作为额外检索臂融入首轮 RRF（闭语义鸿沟，§5.34 诊断）
+    hyde_mode: str = "off"
 
     @classmethod
     def from_settings(cls, settings) -> RetrieveConfig:  # type: ignore[no-untyped-def]
         # 审视 I3：from_settings 不读 use_grep——grep 策略由调用方决定（端点层透传 req.use_grep，
         # eval 层按 golden 类型设 auto）。配置层保守默认 off，避免无心开启多一路 ES 查询。
+        # hyde_mode 不同：always-on 是全局检索质量开关（生产 toggle，env RETRIEVAL_HYDE_MODE），
+        # 故 from_settings 读它；端点/eval 仍可 per-request 覆盖。
         return cls(
             rrf_k=getattr(settings, "retrieval_rrf_k", 60),
             candidate_size=getattr(settings, "retrieval_candidate_size", 100),
             fuse_top=getattr(settings, "retrieval_fuse_top", 50),
             top_k=getattr(settings, "retrieval_top_k", 8),
             rerank_min_score=getattr(settings, "retrieval_rerank_min_score", 0.3),
+            hyde_mode=getattr(settings, "retrieval_hyde_mode", "off"),
         )
 
 
@@ -113,10 +120,14 @@ def retrieve(
 ) -> RetrieveResult:
     """混合检索：两引擎召回 → RRF → 三层 ACL → rerank → 回填 parent。
 
-    Phase 2f HyDE：首轮 refused（rerank 低分/无命中）且 cfg.use_hyde 且 hyde_generator
-    提供时，用 LLM 生成假设文档 → embed → 用假设向量重跑 dense 路二次检索（bm25/grep
-    仍用原 query，复用首轮结果——假设文档对词法检索无意义）。二次检索同样走三层 ACL
-    + B2 兜底（hyde 只换 query 向量，ACL 路径完全不变，红线2）。
+    HyDE（cfg.hyde_mode + hyde_generator）：
+    - "fallback"（Phase 2f）：首轮 refused（rerank 低分/无命中）时，用 LLM 生成假设文档 →
+      embed → 用假设向量重跑 dense 路二次检索（bm25/grep 复用首轮）。
+    - "always"（Phase 3，§5.34/§5.35）：首轮就并行生成 hypo-dense，作为额外检索臂
+      `rankings["hyde_dense"]` 融入首轮 RRF（补 dense 侧语义召回，闭语义鸿沟）。原 query 的
+      dense/bm25 保留不动，限制易查询回归。rerank 仍用真 query。
+    两模式的 hypo 命中都走 _tail 内三层 ACL + B2 兜底（hyde 只换 query 向量，ACL 路径不变，红线2）。
+    hyde 臂失败/空文档降级：丢弃该臂、不破坏主查询（对齐 §5.6 无来源不陈述的降级哲学）。
     """
     cfg = cfg or RetrieveConfig()
     scope = coarse_scope(user)
@@ -169,16 +180,40 @@ def retrieve(
         )
         return [Hit(c, d, s) for c, d, s in raw]
 
+    # Phase 3 always-on HyDE 臂：整条 hypo 链（gen→空文档 guard→embed→dense）包成单个 pool
+    # 任务，返回 (hits, 自己的 timings 子dict)——避免跨线程写共享 timings。只依赖 query，故与
+    # embed/bm25/grep 同波起跑，让 LLM 长延迟与其余臂重叠。仅在 always 模式且有 generator 时启用。
+    hyde_on = cfg.hyde_mode == "always" and hyde_generator is not None
+
+    def _hyde_arm() -> tuple[list[Hit], dict[str, float]]:
+        assert hyde_generator is not None  # hyde_on 已守卫
+        t: dict[str, float] = {}
+        t0 = time.perf_counter()
+        hypo = hyde_generator.generate_hypothetical(query)
+        t["hyde_gen"] = time.perf_counter() - t0
+        if not hypo.strip():
+            # 空假设文档（LLM 推理耗尽/异常）→ 不 embed、丢弃该臂（沿用其余臂）
+            return [], t
+        t0 = time.perf_counter()
+        vec = embedder.embed([hypo])[0].dense
+        t["hyde_embed"] = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        hits = _dense(vec)  # 复用 _dense 闭包（打 Milvus 只读，不碰 PG/session）
+        t["hyde_dense"] = time.perf_counter() - t0
+        return hits, t
+
     rankings: dict[str, list[Hit]] = {}
     timings: dict[str, float] = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        # Wave 1：embed / bm25 / grep 并行（三者无数据依赖）
+    # max_workers=5：grep+hyde 开启后 dense 是第 5 个并发任务，5 worker 保证长跑 hyde 不阻塞尾部重叠
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        # Wave 1：embed / bm25 / grep / hyde 并行（互无数据依赖）
         t0_embed = time.perf_counter()
         fut_embed = pool.submit(embedder.embed, [query])
         t0_bm25 = time.perf_counter()
         fut_bm25 = pool.submit(_bm25)
         t0_grep = time.perf_counter()
         fut_grep = pool.submit(_grep) if grep_phrase else None
+        fut_hyde = pool.submit(_hyde_arm) if hyde_on else None
 
         # embed 完成后立即提交 dense（不等 bm25/grep，让 dense 与它们尾部重叠）
         q_dense = fut_embed.result()[0].dense
@@ -194,6 +229,15 @@ def retrieve(
         if fut_grep is not None:
             rankings["grep"] = fut_grep.result()
             timings["grep"] = time.perf_counter() - t0_grep
+        if fut_hyde is not None:
+            # HyDE 是增强臂：失败降级（丢弃该臂）而非 fail-fast，绝不因它把正常查询打成 500
+            try:
+                hyde_hits, hyde_t = fut_hyde.result()
+                timings.update(hyde_t)
+                if hyde_hits:  # 空（生成失败/空文档）→ 静默丢弃该臂
+                    rankings["hyde_dense"] = hyde_hits
+            except Exception:  # noqa: BLE001 — always-on HyDE 臂失败降级，主查询继续
+                logger.warning("always-on HyDE 臂失败，丢弃该臂沿用其余检索", exc_info=True)
 
     fused = rrf_fuse(rankings, k=cfg.rrf_k)
 
@@ -283,14 +327,15 @@ def retrieve(
 
     result = _tail(fused)
 
-    # Phase 2f HyDE 二次检索：首轮 refused + use_hyde + hyde_generator → 用假设向量重跑 dense。
-    # bm25/grep 复用首轮结果（假设文档对词法检索无意义），仅替换 dense 路重跑 RRF。
+    # Phase 2f HyDE 二次检索（fallback 模式）：首轮 refused + hyde_mode=="fallback" + hyde_generator
+    # → 用假设向量重跑 dense。bm25/grep 复用首轮结果（假设文档对词法检索无意义），仅替换 dense 路重跑 RRF。
     # 三层 ACL 在 _tail 内走全（checker.check 第 3 层），越权用户二次检索仍 0 泄漏（红线2）。
+    # always 模式不进此块（hyde 臂已在首轮 RRF 融合，无第二趟）。
     #
     # 失败降级（审视 B1/B2）：HyDE 是"锦上添花"的增强——LLM 调用失败（GeneratorError/
     # httpx 网络异常）或假设文档为空（LLM 返回空白）时，不应把本来能正常拒答的请求
     # 变成 500。对齐生成路径的降级哲学（§5.6 无来源不陈述）：吞异常，沿用首轮 refused。
-    if result.refused and cfg.use_hyde and hyde_generator is not None:
+    if result.refused and cfg.hyde_mode == "fallback" and hyde_generator is not None:
         try:
             t0_hyde_gen = time.perf_counter()
             hypo_doc = hyde_generator.generate_hypothetical(query)

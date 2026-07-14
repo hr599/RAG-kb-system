@@ -82,7 +82,7 @@ def test_main_gate_p95_pass_exits_0(monkeypatch) -> None:  # type: ignore[no-unt
     """D4：--gate-p95 指定，所有梯度 p95 ≤ 阈值 → return 0。"""
     import eval.load_test as lt
 
-    async def _mock_run(base_url, concurrencies, reqs, user_id):
+    async def _mock_run(base_url, concurrencies, reqs, user_id, query_paths=None):
         return [{"concurrency": c, "p95": 0.5, "n_success": reqs} for c in concurrencies]
 
     monkeypatch.setattr(lt, "_run", _mock_run)
@@ -94,7 +94,7 @@ def test_main_gate_p95_fail_exits_2(monkeypatch) -> None:  # type: ignore[no-unt
     """D4：--gate-p95 指定，某梯度 p95 > 阈值 → return 2（门禁失败）。"""
     import eval.load_test as lt
 
-    async def _mock_run(base_url, concurrencies, reqs, user_id):
+    async def _mock_run(base_url, concurrencies, reqs, user_id, query_paths=None):
         return [
             {"concurrency": 1, "p95": 0.5, "n_success": reqs},  # 通过
             {"concurrency": 5, "p95": 2.0, "n_success": reqs},  # 超阈值
@@ -109,7 +109,7 @@ def test_main_no_gate_exits_0(monkeypatch) -> None:  # type: ignore[no-untyped-d
     """D4：不指定 --gate-p95 → 不做门禁判定，无论 p95 多少都 return 0。"""
     import eval.load_test as lt
 
-    async def _mock_run(base_url, concurrencies, reqs, user_id):
+    async def _mock_run(base_url, concurrencies, reqs, user_id, query_paths=None):
         return [{"concurrency": c, "p95": 999.0, "n_success": reqs} for c in concurrencies]
 
     monkeypatch.setattr(lt, "_run", _mock_run)
@@ -126,7 +126,7 @@ def test_main_accepts_argv(monkeypatch) -> None:  # type: ignore[no-untyped-def]
 
     captured = {}
 
-    async def _mock_run(base_url, concurrencies, reqs, user_id):
+    async def _mock_run(base_url, concurrencies, reqs, user_id, query_paths=None):
         captured["concs"] = concurrencies
         return [{"concurrency": c, "p95": 0.5, "n_success": reqs} for c in concurrencies]
 
@@ -143,7 +143,7 @@ def test_main_empty_results_exits_3(monkeypatch) -> None:  # type: ignore[no-unt
     """
     import eval.load_test as lt
 
-    async def _mock_run(base_url, concurrencies, reqs, user_id):
+    async def _mock_run(base_url, concurrencies, reqs, user_id, query_paths=None):
         return []
 
     monkeypatch.setattr(lt, "_run", _mock_run)
@@ -160,7 +160,7 @@ def test_main_all_failed_exits_3_not_fake_pass(monkeypatch) -> None:  # type: ig
     """
     import eval.load_test as lt
 
-    async def _mock_run(base_url, concurrencies, reqs, user_id):
+    async def _mock_run(base_url, concurrencies, reqs, user_id, query_paths=None):
         # 模拟服务不可达：所有请求失败，latencies 空
         return [
             {

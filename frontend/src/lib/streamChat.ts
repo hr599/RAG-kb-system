@@ -7,7 +7,7 @@
  * 不用 EventSource（只支持 GET）—— POST + fetch ReadableStream（§3.4）。
  */
 
-import { ApiError, BASE_URL, init } from "./api";
+import { ApiError, BASE_URL, getToken, handleUnauthorized, init } from "./api";
 import { parseSseStream } from "./sse";
 import type {
   ChatRequest,
@@ -31,7 +31,18 @@ export async function* streamChat(
   req: ChatRequest,
   signal?: AbortSignal,
 ): AsyncGenerator<SseEvent> {
-  const res = await fetch(`${BASE_URL}/chat/stream`, init(signal, req));
+  const reqInit = init(signal, req);
+  const token = getToken();
+  if (token) {
+    const headers = new Headers(reqInit.headers);
+    headers.set("Authorization", `Bearer ${token}`);
+    reqInit.headers = headers;
+  }
+  const res = await fetch(`${BASE_URL}/chat/stream`, reqInit);
+  if (res.status === 401) {
+    handleUnauthorized();
+    throw new ApiError("登录已过期", 401);
+  }
   if (!res.ok) {
     throw new ApiError(`流式问答请求失败：HTTP ${res.status}`, res.status);
   }

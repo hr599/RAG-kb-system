@@ -29,6 +29,7 @@ from sqlalchemy import (
     String,
     Text,
     Uuid,
+    false,
     func,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, INET
@@ -299,6 +300,42 @@ class Feedback(Base):
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class UserAccount(Base):
+    """账户（自服务与管理层 §3.3）。
+
+    dev 轻量自建认证：含 password_hash（argon2id）。生产换 IdP 后此列废弃，表降级为
+    IdP 身份投影（clearance/is_admin/can_upload 是 app 专属属性，IdP 不管）。
+    clearance 从此处持久化（替掉 acl_seed.TEST_USERS 常量）；groups 仍查 user_groups
+    （每请求实时查——红线2 用户侧撤销即时性来源）。注意与 authz/core.py 的 User
+    dataclass（运行期内存对象）区分：本表是持久化账户，User 是检索主体快照。
+    migration 0007 建表 + backfill 5 个 TEST_USERS。
+    """
+
+    __tablename__ = "users"
+
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    email: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    display_name: Mapped[str | None] = mapped_column(Text)
+    password_hash: Mapped[str | None] = mapped_column(Text)  # dev 自建认证；生产废弃
+    clearance: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0, server_default="0")
+    is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    can_upload: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    tenant_id: Mapped[str] = mapped_column(Text, nullable=False, default="default", server_default="default")
+    disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Group(Base):
+    """组实体（自服务与管理层 §4.1）。把 user_groups/doc_acl 的自由 group_id 实体化。"""
+
+    __tablename__ = "groups"
+
+    group_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 __all__ = [
     "AuditLog",
     "Base",
@@ -307,7 +344,9 @@ __all__ = [
     "DocAcl",
     "Document",
     "Feedback",
+    "Group",
     "JobLog",
     "ParseFailure",
+    "UserAccount",
     "UserGroup",
 ]

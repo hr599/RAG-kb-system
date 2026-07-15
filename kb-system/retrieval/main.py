@@ -37,6 +37,11 @@ app = FastAPI(
     version="0.1.0",
 )
 
+# 自服务与管理层端点（/auth /admin，草图 §9）
+from authz.router import router as _self_service_router  # noqa: E402
+
+app.include_router(_self_service_router)
+
 # CORS：解锁浏览器前端跨源调用（前端 dev server 与后端不同源）。
 # 开发期默认放开全部来源（RETRIEVAL_CORS_ORIGINS 逗号分隔可收紧，如 http://localhost:5173）。
 # 生产应收紧为具体前端域名；当前身份走 body 的 user_id、无 Cookie，故不开 allow_credentials。

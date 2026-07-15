@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { streamChat } from "@/lib/streamChat";
 import type {
   ChatResponse,
@@ -50,18 +50,38 @@ export interface UseChatApi {
   state: ChatState;
   /** 当前点开的 [n]（带 turnId，避免多轮错位）。null=关。 */
   activeRef: ActiveRef | null;
-  /** 发起新一轮问答。user_id 由调用方从 useUser 传入。 */
+  /** 发起新一轮问答。user_id 由调用方从 useAuth 传入。 */
   ask: (query: string, userId: string) => Promise<void>;
   /** 点 [n] 开/关证据抽屉。turnId 锁定所属轮次。 */
   selectRef: (turnId: string, n: number | null) => void;
+  /** 清空内存中的轮次（清空历史用，不碰 localStorage——由调用方清）。 */
+  reset: () => void;
   /** 是否正在流式（禁用输入框）。 */
   isStreaming: boolean;
 }
 
-export function useChat(): UseChatApi {
-  const [state, setState] = useState<ChatState>({ turns: [], active: null });
+export interface UseChatOptions {
+  /** 挂载/切账号时注入的初始轮次（来自持久化历史，自服务层 §7）。 */
+  initialTurns?: Turn[];
+  /**
+   * 状态落定（streaming→终态）后的持久化回调。调用方在此把 turns 写 localStorage。
+   * 仅在非 streaming 轮次后触发（demo 档不固化半截答案）。
+   */
+  onPersist?: (turns: Turn[]) => void;
+}
+
+export function useChat(opts: UseChatOptions = {}): UseChatApi {
+  const { initialTurns, onPersist } = opts;
+  const [state, setState] = useState<ChatState>(() => ({
+    turns: initialTurns ?? [],
+    active: null,
+  }));
   const [activeRef, setActiveRef] = useState<ActiveRef | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  // unmount 时 abort 进行中的流（切账号 key 重挂 / 登出 / 关页）：避免 SSE 连接泄漏 +
+  // detached 异步迭代继续消费（审视 important#1）。
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   /** 用 reducer 风格更新指定 id 的 turn（setState updater 拿最新 state，无 stale）。 */
   const update = useCallback((id: string, mut: (t: Turn) => Turn) => {
@@ -71,6 +91,21 @@ export function useChat(): UseChatApi {
       return { turns, active: nextActive };
     });
   }, []);
+
+  // 持久化（自服务层 §7）：当"有 streaming 轮次"翻转为"无 streaming 轮次"时落盘一次。
+  // 这样只在每轮落定（answered/denied/error/abort）后写，不在逐 token 时频繁写。
+  // onPersist 用 ref 持有，避免它变化时重挂 effect（deps 只关心是否在 streaming）。
+  const onPersistRef = useRef(onPersist);
+  onPersistRef.current = onPersist;
+  const hasStreaming = state.turns.some((t) => t.status === "streaming");
+  const wasStreamingRef = useRef(false);
+  useEffect(() => {
+    if (wasStreamingRef.current && !hasStreaming) {
+      // 刚从"有 streaming"变成"无 streaming"——一轮落定，写盘
+      onPersistRef.current?.(state.turns);
+    }
+    wasStreamingRef.current = hasStreaming;
+  }, [hasStreaming, state.turns]);
 
   const ask = useCallback(
     async (query: string, userId: string) => {
@@ -114,11 +149,17 @@ export function useChat(): UseChatApi {
     );
   }, []);
 
+  const reset = useCallback(() => {
+    setState({ turns: [], active: null });
+    setActiveRef(null);
+  }, []);
+
   return {
     state,
     activeRef,
     ask,
     selectRef,
+    reset,
     isStreaming: state.active?.status === "streaming",
   };
 }

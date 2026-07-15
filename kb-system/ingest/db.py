@@ -18,11 +18,24 @@ _SessionLocal: sessionmaker[Session] | None = None
 
 
 def get_engine(settings: Settings | None = None) -> Engine:
-    """获取全局 Engine 单例（首次按 settings.database_url 创建）。"""
+    """获取全局 Engine 单例（首次按 settings.database_url 创建）。
+
+    连接池配置：
+      - pool_recycle=1800：30 分钟回收（防 PG/中间件 idle 超时主动断连后的失效连接）。
+        注意：不开 pool_pre_ping——它在每次借连接时多一次 SELECT 1 round-trip，
+        本地 dev 首次借连接 +1s 延迟，累积（每请求多 session）导致写操作 3-5s 卡顿。
+        生产环境（PG 可能重启/网络不稳）再按需开 pre_ping。
+      - pool_timeout=5：借连接最多等 5s（默认 30s 太长，连接池耗尽时快速失败而非卡 30s）。
+    """
     global _engine
     if _engine is None:
         s = settings or get_settings()
-        _engine = create_engine(s.database_url, future=True)
+        _engine = create_engine(
+            s.database_url,
+            future=True,
+            pool_recycle=1800,
+            pool_timeout=5,
+        )
     return _engine
 
 

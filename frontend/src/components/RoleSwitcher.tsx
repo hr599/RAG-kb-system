@@ -1,7 +1,9 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Check, ChevronDown } from "lucide-react";
+import { LogOut, Moon, Sun } from "lucide-react";
 import { Badge, type BadgeVariant } from "@/components/ui/badge";
-import { ROLES, clearanceLabel, type Role } from "@/lib/roles";
+import { useAuth } from "@/hooks/useAuth";
+import { useTheme } from "@/hooks/useTheme";
+import { clearanceLabel } from "@/lib/roles";
 import { cn } from "@/lib/utils";
 
 /** 密级章配色：L0 普通 neutral / L1 重要 amber / L2 核心 seal（朱红，最醒目）。 */
@@ -11,75 +13,75 @@ function clearanceTone(level: number): BadgeVariant {
   return "neutral";
 }
 
-/** 密级章徽标（frontend-design §3.1 印章隐喻）。 */
-function ClearanceSeal({ level, className }: { level: number; className?: string }) {
-  return (
-    <Badge variant={clearanceTone(level)} className={cn("uppercase", className)}>
-      {clearanceLabel(level)}
-    </Badge>
-  );
-}
-
 /**
- * 身份切换器（frontend-design §3.1）—— 演示 ACL 的钥匙。
- * 触发器 + 下拉项均带密级章（L0/L1/L2 分色），把"我是什么密级"肉眼可见。
+ * 用户菜单（替代旧 RoleSwitcher）。显示当前登录身份（自服务层 §3）：
+ * 显示名 + 密级章 + 可见组。下拉含登出。
+ *
+ * 登录态驱动，不再是演示切换器。ACL 隔离演示改由管理台"移组"完成（红线2 可视化）。
  */
-export function RoleSwitcher({
-  role,
-  onChange,
-}: {
-  role: Role;
-  onChange: (r: Role) => void;
-}) {
+export function UserMenu() {
+  const { user, logout } = useAuth();
+  const { theme, toggle } = useTheme();
+  if (!user) return null;
+
+  const groupLabel = user.groups.length > 0 ? user.groups.join(", ") : "（无组）";
+  const isDark = theme === "dark";
+
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild>
         <button
           className="flex items-center gap-2 rounded-lg border border-hairline bg-surface px-3 py-1.5 text-sm hover:bg-surface-sunken"
-          aria-label="切换身份"
+          aria-label="账户"
         >
           <span className="flex h-7 w-7 items-center justify-center rounded-full bg-ink text-xs font-medium text-paper">
-            {role.label.slice(0, 1)}
+            {(user.display_name ?? user.user_id).slice(0, 1)}
           </span>
           <span className="flex flex-col items-start leading-tight">
             <span className="flex items-center gap-1.5 text-ink">
-              {role.label}
-              <ClearanceSeal level={role.clearance} />
+              {user.display_name ?? user.user_id}
+              <Badge variant={clearanceTone(user.clearance)} className="uppercase">
+                {clearanceLabel(user.clearance)}
+              </Badge>
+              {user.is_admin && (
+                <Badge variant="focus" className="uppercase">
+                  管理员
+                </Badge>
+              )}
             </span>
-            <span className="font-mono text-xs text-ink-muted">
-              {role.user_id} · 可见 {role.group_id}
-            </span>
+            <span className="font-mono text-xs text-ink-muted">可见 {groupLabel}</span>
           </span>
-          <ChevronDown className="h-4 w-4 text-ink-muted" />
         </button>
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content
           align="end"
           sideOffset={6}
-          className="z-50 w-64 rounded-card border border-hairline bg-surface p-1 shadow-card"
+          className={cn(
+            "z-50 w-64 rounded-card border border-hairline bg-surface p-1 shadow-card",
+          )}
         >
-          {ROLES.map((r) => (
-            <DropdownMenu.Item
-              key={r.user_id}
-              onSelect={() => onChange(r)}
-              className={cn(
-                "flex cursor-pointer items-center justify-between rounded-md px-2 py-2 text-sm outline-none data-[highlighted]:bg-surface-sunken",
-                r.user_id === role.user_id && "bg-surface-sunken",
-              )}
-            >
-              <span className="flex flex-col">
-                <span className="flex items-center gap-1.5 text-ink">
-                  {r.label}
-                  <ClearanceSeal level={r.clearance} />
-                </span>
-                <span className="font-mono text-xs text-ink-muted">
-                  {r.user_id} · 可见 {r.group_id}
-                </span>
-              </span>
-              {r.user_id === role.user_id && <Check className="h-4 w-4 text-verify" />}
-            </DropdownMenu.Item>
-          ))}
+          <div className="px-3 py-2">
+            <p className="font-mono text-xs text-ink-muted">{user.email}</p>
+            <p className="font-mono text-xs text-ink-muted">
+              {user.user_id} · {user.groups.join(", ") || "无组"}
+            </p>
+          </div>
+          <DropdownMenu.Item
+            onSelect={toggle}
+            className="flex cursor-pointer items-center gap-2 rounded-md px-3 py-2 text-sm text-ink outline-none data-[highlighted]:bg-surface-sunken"
+          >
+            {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            {isDark ? "浅色模式" : "深色模式"}
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator className="my-1 h-px bg-hairline" />
+          <DropdownMenu.Item
+            onSelect={() => logout()}
+            className="flex cursor-pointer items-center gap-2 rounded-md px-3 py-2 text-sm text-seal outline-none data-[highlighted]:bg-surface-sunken"
+          >
+            <LogOut className="h-4 w-4" />
+            登出
+          </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>

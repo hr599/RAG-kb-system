@@ -110,6 +110,67 @@ export interface HealthStatus {
   dependencies: Record<string, string>;
 }
 
+// ── auth（自服务层 §3，authz/router.py）──
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+}
+
+/** 用户出参（authz/router.py UserOut）。 */
+export interface AppUser {
+  user_id: string;
+  email: string;
+  display_name: string | null;
+  clearance: number;
+  is_admin: boolean;
+  can_upload: boolean;
+  disabled: boolean;
+  groups: string[];
+}
+
+export interface LoginResponse {
+  token: string;
+  user: AppUser;
+}
+
+export interface MeResponse {
+  user: AppUser;
+}
+
+// ── admin（自服务层 §4，authz/router.py）──
+
+export interface CreateUserRequest {
+  user_id: string;
+  email: string;
+  display_name?: string;
+  password: string;
+  clearance?: number;
+  is_admin?: boolean;
+  can_upload?: boolean;
+  groups?: string[];
+}
+
+export interface PatchUserRequest {
+  clearance?: number;
+  is_admin?: boolean;
+  can_upload?: boolean;
+  disabled?: boolean;
+  display_name?: string;
+}
+
+export interface GroupOut {
+  group_id: string;
+  name: string;
+  description: string | null;
+}
+
+export interface CreateGroupRequest {
+  group_id: string;
+  name: string;
+  description?: string;
+}
+
 // ── /retrieve（main.py:93-121） ──
 // 检索台模式用：只检索不生成，展示越权剔除指标 + hits。
 

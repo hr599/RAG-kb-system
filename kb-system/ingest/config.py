@@ -73,6 +73,11 @@ class Settings(BaseSettings):
     # ── 应用 ────────────────────────────────────────────────────────
     app_env: str = "dev"
     app_log_level: str = "INFO"
+    # 自服务层 session token HMAC 签名密钥（草图 §3.4 dev 轻量自建认证）。
+    # 生产必经 env 注入强随机值；dev 默认值仅供本地。密钥零落盘：只从 env 读，不写日志。
+    session_secret: str = "dev-insecure-session-secret-change-in-prod"
+    # session token 有效期（秒），默认 12h
+    session_ttl_sec: int = 43200
 
     # ── 入库（M1）───────────────────────────────────────────────────
     # 连接器断点续传 state 文件存放目录

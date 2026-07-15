@@ -1,0 +1,71 @@
+# 告警规则（M9 §10.1，阈值取 v2.md §10.1 监控指标表）。
+# 无 alertmanager：规则在 Prometheus /alerts 页显示 inactive→pending→firing（演练可见）。
+groups:
+  - name: kb-system
+    rules:
+      # 服务/依赖存活
+      - alert: AppDown
+        expr: up{job="kb-app"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "检索服务 /metrics 不可达（app 挂或未起）"
+
+      - alert: MilvusDown
+        expr: up{job="milvus"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Milvus 节点不可达 —— M9 故障演练目标（docker stop milvus 即触发）"
+
+      - alert: ElasticsearchDown
+        expr: up{job="elasticsearch"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Elasticsearch exporter 不可达"
+
+      # 服务质量（§10.1：p95 > 3s 持续 5min）
+      - alert: HighRetrieveP95
+        expr: histogram_quantile(0.95, sum(rate(kb_request_latency_seconds_bucket{endpoint="/retrieve"}[5m])) by (le)) > 3
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "检索 p95 > 3s 持续 5min（§10.1）"
+
+      - alert: HighFirstTokenLatency
+        expr: histogram_quantile(0.95, sum(rate(kb_first_token_seconds_bucket[5m])) by (le)) > 2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "流式首 token p95 > 2s 持续 5min（§10.1 首 token <2s）"
+
+      # 安全（§10.1：审计写失败 >0 立即告警）
+      - alert: AuditWriteFailure
+        expr: increase(kb_audit_write_fail_total[5m]) > 0
+        for: 0m
+        labels: { severity: critical }
+        annotations:
+          summary: "审计写入失败 —— 合规风险，立即排查（§10.1）"
+
+      # 数据一致性（§10.1：索引对账差异）
+      - alert: ReconcileDrift
+        expr: kb_reconcile_diff > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "索引对账 PG≠Milvus（|差值|>0）"
+
+      # 质量（§10.1：检索零命中率抬升的近似——refused 率 > 30% 持续 15min）
+      - alert: HighRefusalRate
+        expr: |
+          sum(rate(kb_denied_total{reason="refused"}[15m]))
+          / clamp_min(sum(rate(kb_requests_total{endpoint=~"/chat.*|/retrieve"}[15m])), 0.0001) > 0.3
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "拒答(零命中)率 > 30% 持续 15min —— 检索质量/语料漂移排查（§10.1）"
+
+      # 注：Milvus 查询 p95>500ms、GPU 显存>90%（§10.1）依赖 Milvus 内部指标名 / GPU exporter，
+      # 本阶段无 GPU exporter（TEI 在云 GPU，标 N/A）；Milvus 延迟规则待确认 9091 暴露的
+      # 具体 histogram 指标名后补（milvus_proxy_* 因版本而异）。

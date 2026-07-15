@@ -22,11 +22,13 @@ import os
 import time
 from collections.abc import AsyncIterator
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from starlette.responses import StreamingResponse
 
 app = FastAPI(
@@ -39,9 +41,7 @@ app = FastAPI(
 # 开发期默认放开全部来源（RETRIEVAL_CORS_ORIGINS 逗号分隔可收紧，如 http://localhost:5173）。
 # 生产应收紧为具体前端域名；当前身份走 body 的 user_id、无 Cookie，故不开 allow_credentials。
 _cors_origins = [
-    o.strip()
-    for o in os.environ.get("RETRIEVAL_CORS_ORIGINS", "*").split(",")
-    if o.strip()
+    o.strip() for o in os.environ.get("RETRIEVAL_CORS_ORIGINS", "*").split(",") if o.strip()
 ]
 app.add_middleware(
     CORSMiddleware,
@@ -52,6 +52,44 @@ app.add_middleware(
 )
 
 _START_AT = time.time()
+
+
+@app.middleware("http")
+async def _metrics_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    """统一记请求延迟 + 计数（QPS 源），覆盖所有端点。指标写在 finally，绝不吞异常/改响应。
+
+    /metrics 自身不计（避免抓取噪声）。endpoint 用 path（固定集合、无路径参数 → 无基数爆炸）。
+    """
+    if request.url.path == "/metrics":
+        return await call_next(request)
+    from retrieval.metrics import REQUEST_LATENCY, REQUEST_TOTAL
+
+    start = time.perf_counter()
+    outcome = "5xx"
+    try:
+        response = await call_next(request)
+        outcome = f"{response.status_code // 100}xx"
+        return response
+    finally:
+        # label 用**匹配到的路由模板**（固定集合）；未匹配（404/乱路径）归 "<unmatched>"，
+        # 防未认证端点被随机路径打爆 label 基数 → 时序无限增长（审视 M9 #1）。
+        route = request.scope.get("route")
+        endpoint = getattr(route, "path", None) or "<unmatched>"
+        REQUEST_LATENCY.labels(endpoint=endpoint).observe(time.perf_counter() - start)
+        REQUEST_TOTAL.labels(endpoint=endpoint, outcome=outcome).inc()
+
+
+@app.get("/metrics")
+async def metrics_endpoint():  # type: ignore[no-untyped-def]
+    """Prometheus 抓取端点（设计 §8）。惰性刷新对账 gauge（best-effort，组件未就绪则跳过）。"""
+    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+    from starlette.responses import Response
+
+    from retrieval.metrics import refresh_reconcile_gauge
+
+    if _components._ready:
+        refresh_reconcile_gauge(_components.session_local)
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 class HealthStatus(BaseModel):
@@ -119,6 +157,7 @@ class RetrieveResponse(BaseModel):
     refused: bool
     n_candidates: int
     n_acl_filtered: int = 0  # 第 3 层剔除的越权候选数
+    request_id: str = ""  # M9：每请求唯一 id，供 /feedback 回链快照
 
 
 # ── Phase 2a：/chat 非流式端到端问答 ──
@@ -135,10 +174,21 @@ class ChatRequest(BaseModel):
 
 
 class ChunkRefOut(BaseModel):
-    """引用可回溯的 chunk 标识（审视 M3：citation refs 是 [n] 编号，需能映射回 chunk_id）。"""
+    """引用可回溯的 chunk 标识（审视 M3：citation refs 是 [n] 编号，需能映射回 chunk_id）。
+
+    前端证据抽屉（frontend-design §3.6）需渲染 chunk_type / score / 原文 / parent 上下文 /
+    密级 Lx / acl_groups——故除标识外附这些富字段。denied=True 时上层清空 chunks（不泄漏），
+    故这些字段只在成功作答时出现。classification/acl_groups 来自 Document（doc-meta 批量查）。
+    """
 
     chunk_id: str
     doc_id: str
+    chunk_type: str = ""
+    score: float = 0.0  # rerank 分（非 BM25/内积原生分）
+    text: str = ""
+    parent_text: str = ""
+    classification: int = 0  # 密级 0 普通 / 1 重要 / 2 核心
+    acl_groups: list[str] = []
 
 
 class CitationOut(BaseModel):
@@ -170,6 +220,10 @@ class ChatResponse(BaseModel):
     denied: bool = False
     denied_reason: str = ""
     n_degraded: int = 0
+    # 审视 F1/F2：结构化区分 refused 的两个子因，避免前端靠 answer 文村子串匹配。
+    # truncated_by_acl=True 表示"库里有但越权剔除光了"（权限受限）；False 表示"真无相关内容"。
+    truncated_by_acl: bool = False
+    request_id: str = ""  # M9：每请求唯一 id，供 /feedback 回链快照
 
 
 class _Components:
@@ -220,9 +274,11 @@ def _run_retrieve(req: RetrieveRequest, client_ip: str | None = None) -> Retriev
     from authz.audit import log_audit
     from authz.core import load_user
     from retrieval.core import RetrieveConfig, retrieve
+    from retrieval.metrics import note_audit, record_acl_filtered, record_denial
 
     _components.ensure()
     t0 = time.perf_counter()
+    request_id = uuid4()  # M9：本请求唯一 id（写审计 + 回响应供 /feedback 回链）
     cfg = RetrieveConfig(
         rrf_k=_components.cfg.rrf_k,
         candidate_size=_components.cfg.candidate_size,
@@ -249,17 +305,25 @@ def _run_retrieve(req: RetrieveRequest, client_ip: str | None = None) -> Retriev
             cfg=cfg,
             hyde_generator=getattr(_components, "hyde_generator", None),
         )
+        # M9 指标：越权剔除数 + 拒答计数（复用已算值，纯内存）
+        record_acl_filtered(result.n_acl_filtered)
+        if result.refused:
+            record_denial("refused")
         # 审计（§6.4）：query（正常）/ denied（拒答或越权全剔致 refused）。独立 session 写，
         # best-effort（写失败不反噬本请求）。用 _components.session_local（业务 session 只读、无 commit）。
-        log_audit(
-            _components.session_local,
-            user_id=req.user_id,
-            action="denied" if result.refused else "query",
-            query_text=req.query,
-            retrieved_chunk_ids=[h.chunk_id for h in result.hits],
-            latency_ms=int((time.perf_counter() - t0) * 1000),
-            client_ip=client_ip,
-            denied=result.refused,
+        # note_audit：审计写失败 → kb_audit_write_fail_total +1（M9 §10.1 告警）。
+        note_audit(
+            log_audit(
+                _components.session_local,
+                user_id=req.user_id,
+                action="denied" if result.refused else "query",
+                query_text=req.query,
+                retrieved_chunk_ids=[h.chunk_id for h in result.hits],
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                client_ip=client_ip,
+                denied=result.refused,
+                request_id=request_id,
+            )
         )
         return RetrieveResponse(
             hits=[RetrievedChunkOut(**vars(h)) for h in result.hits],
@@ -268,6 +332,7 @@ def _run_retrieve(req: RetrieveRequest, client_ip: str | None = None) -> Retriev
             refused=result.refused,
             n_candidates=result.n_candidates,
             n_acl_filtered=result.n_acl_filtered,
+            request_id=str(request_id),
         )
     except _PROGRAMMING_BUG_EXC:
         # 审视对称性（独立核验发现）：与 _run_chat / _stream_chat 一致——编程 bug
@@ -306,12 +371,74 @@ _PROGRAMMING_BUG_EXC: tuple[type[Exception], ...] = (
 )
 
 
-def _chat_core(result, query, generator, nli_judge) -> ChatResponse:  # type: ignore[no-untyped-def]
+def _load_doc_meta(session, doc_ids: list[str]) -> dict[str, tuple[int, list[str]]]:  # type: ignore[no-untyped-def]
+    """doc_id → (classification, acl_groups)。证据抽屉要渲染密级/可见组（frontend-design §3.6），
+    这些是 Document 层属性，retrieval 的 RetrievedChunk 不带。按 unique doc_id 批量查（一跳，
+    避免每个 chunk 单查 N+1）。非合法 UUID 的脏 doc_id 先过滤掉（对齐 _load_chunk_meta，
+    避免单条坏值触发 PG invalid-uuid DataError 拖垮整条查询）。
+    """
+    from uuid import UUID
+
+    from ingest.models import Document
+
+    seen: set[str] = set()
+    uuids: list[UUID] = []
+    for d in doc_ids:
+        if not d or d in seen:
+            continue
+        try:
+            uuids.append(UUID(d))
+        except ValueError:
+            continue  # 脏 doc_id：跳过（不阻塞作答，落默认）。故意吞 ValueError——与
+            # _PROGRAMMING_BUG_EXC 把 retrieve 段脏数据冒泡成 500 的语义不同：本函数是
+            # 作答后 best-effort 补证据抽屉字段，缺了别拖垮已生成的答案。
+        seen.add(d)
+    if not uuids:
+        return {}
+    rows = session.execute(
+        select(Document.doc_id, Document.classification, Document.acl_groups).where(
+            Document.doc_id.in_(uuids)
+        )
+    ).all()
+    return {str(did): (cls, groups) for did, cls, groups in rows}
+
+
+def _chunks_for_answer(session, result):  # type: ignore[no-untyped-def]
+    """从检索结果构造前端证据抽屉可渲染的 ChunkRefOut 列表（_chat_core 与 _stream_chat 共享）。
+
+    order_hits 给编号顺序；RetrievedChunk 已带 chunk_type/score/text/parent_text；
+    classification/acl_groups 用 doc_id 批量查 Document 补齐。session=None（单元测试注入
+    FakeGenerator 路径，无 PG）时只填标识——保持 _chat_core infra-free 可测（审视 S3/S6）。
+    """
+    from gen.prompt import order_hits
+
+    hits = order_hits(result.hits)
+    if session is None:
+        return [ChunkRefOut(chunk_id=h.chunk_id, doc_id=h.doc_id) for h in hits]
+    doc_meta = _load_doc_meta(session, [h.doc_id for h in hits])
+    return [
+        ChunkRefOut(
+            chunk_id=h.chunk_id,
+            doc_id=h.doc_id,
+            chunk_type=h.chunk_type,
+            score=h.score,
+            text=h.text,
+            parent_text=h.parent_text,
+            classification=doc_meta.get(h.doc_id, (0, []))[0],
+            acl_groups=doc_meta.get(h.doc_id, (0, []))[1],
+        )
+        for h in hits
+    ]
+
+
+def _chat_core(result, query, generator, nli_judge, session=None) -> ChatResponse:  # type: ignore[no-untyped-def]
     """生成→校验→拒答核心逻辑（可注入组件，审视 S3/S6）。
 
     从 _run_chat 抽出，使端到端测试能注入 FakeGenerator/可控 generator 直接调真逻辑，
     而非重写一遍（消除 _simulate_chat 假绿）。生成失败（httpx 异常/GeneratorError）降级
-    为拒答而非裸 500（§5.6 无来源不陈述哲学）。
+    为拒答而非裸 500（§5.6 无来源不陈述哲学）。session 可选：线上 _run_chat 传真 PG 会话
+    （补齐 chunk 密级/acl_groups 供前端证据抽屉），单元测试注入 FakeGenerator 时省略
+    （_chunks_for_answer 落标识，保持 infra-free 可测，审视 S3/S6）。
 
     §6.3 ①②④⑤⑥ 注入纵深防御归 M5；Phase 2a 仅落第③项（prompt 标签隔离，S1 已修）
     + query 长度上限（M1，ChatRequest 约束）。
@@ -319,17 +446,22 @@ def _chat_core(result, query, generator, nli_judge) -> ChatResponse:  # type: ig
     import httpx
 
     from gen.client import Generator, GeneratorError
-    from gen.prompt import build_prompt, order_hits
+    from gen.prompt import build_prompt
     from gen.refusal import GENERATION_UNAVAILABLE, OUTPUT_BLOCKED, refusal_message
     from gen.verify import verify_answer
 
     log = logging.getLogger(__name__)
-    # 拒答：refused（rerank 低分或无命中）→ 分支文案
+    # 拒答：refused（rerank 低分或无命中）→ 分支文案 + 结构化子因（truncated_by_acl）
     if result.refused:
-        return ChatResponse(answer=refusal_message(result), denied=True, denied_reason="refused")
+        return ChatResponse(
+            answer=refusal_message(result),
+            denied=True,
+            denied_reason="refused",
+            truncated_by_acl=result.truncated_by_acl,
+        )
 
-    # 编号→chunk 回溯（审视 M3：[n] 能映射回 chunk_id/doc_id）
-    chunks = [ChunkRefOut(chunk_id=h.chunk_id, doc_id=h.doc_id) for h in order_hits(result.hits)]
+    # 编号→chunk 回溯（审视 M3：[n] 能映射回 chunk_id/doc_id），session 在线时补齐富字段
+    chunks = _chunks_for_answer(session, result)
 
     try:
         messages = build_prompt(query, result.hits)
@@ -342,9 +474,7 @@ def _chat_core(result, query, generator, nli_judge) -> ChatResponse:  # type: ig
         rv = review_output(verified.answer, query)
         if rv.violation:
             log.warning("项6 输出审查拦截：category=%s matched=%r", rv.category, rv.matched)
-            return ChatResponse(
-                answer=OUTPUT_BLOCKED, denied=True, denied_reason="output_blocked"
-            )
+            return ChatResponse(answer=OUTPUT_BLOCKED, denied=True, denied_reason="output_blocked")
         return ChatResponse(
             answer=verified.answer,
             citations=[
@@ -413,23 +543,31 @@ def _run_chat(req: ChatRequest, client_ip: str | None = None) -> ChatResponse:
     """
     from authz.audit import answer_digest, log_audit
     from gen.refusal import RETRIEVAL_UNAVAILABLE
+    from retrieval.metrics import note_audit, record_acl_filtered, record_denial
 
     log = logging.getLogger(__name__)
     _components.ensure()
     t0 = time.perf_counter()
+    request_id = uuid4()  # M9：本请求唯一 id
 
     def _audit(resp: ChatResponse) -> ChatResponse:
         """审计 §6.4：query（正常答）/ denied（拒答）。答案只留 sha256 摘要（隐私 + 存储）。"""
-        log_audit(
-            _components.session_local,
-            user_id=req.user_id,
-            action="denied" if resp.denied else "query",
-            query_text=req.query,
-            answer_sha256=answer_digest(resp.answer),
-            model="chat-main",
-            latency_ms=int((time.perf_counter() - t0) * 1000),
-            client_ip=client_ip,
-            denied=resp.denied,
+        resp.request_id = str(request_id)  # 回响应供 /feedback 回链
+        if resp.denied:
+            record_denial(resp.denied_reason)  # M9：按原因计拒答（含 injection_blocked）
+        note_audit(
+            log_audit(
+                _components.session_local,
+                user_id=req.user_id,
+                action="denied" if resp.denied else "query",
+                query_text=req.query,
+                answer_sha256=answer_digest(resp.answer),
+                model="chat-main",
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+                client_ip=client_ip,
+                denied=resp.denied,
+                request_id=request_id,
+            )
         )
         return resp
 
@@ -458,7 +596,12 @@ def _run_chat(req: ChatRequest, client_ip: str | None = None) -> ChatResponse:
                     answer=RETRIEVAL_UNAVAILABLE, denied=True, denied_reason="retrieval_unavailable"
                 )
             )
-        return _audit(_chat_core(result, req.query, _components.generator, _components.nli_judge))
+        record_acl_filtered(result.n_acl_filtered)  # M9：越权剔除候选数
+        return _audit(
+            _chat_core(
+                result, req.query, _components.generator, _components.nli_judge, session=session
+            )
+        )
     finally:
         session.close()
 
@@ -499,28 +642,51 @@ async def _stream_chat(req: ChatRequest) -> AsyncIterator[str]:
     """
     import httpx
 
+    from authz.audit import answer_digest, log_audit
     from gen.client import GeneratorError
     from gen.injection import detect_injection, review_output
-    from gen.prompt import build_prompt, order_hits
+    from gen.prompt import build_prompt
     from gen.refusal import INJECTION_BLOCKED, refusal_message
     from gen.verify import verify_answer
+    from retrieval.metrics import (
+        FIRST_TOKEN_LATENCY,
+        note_audit,
+        record_acl_filtered,
+        record_denial,
+    )
 
     log = logging.getLogger(__name__)
     _components.ensure()
+    _req_start = (
+        time.perf_counter()
+    )  # M9 首 token 延迟基线（端到端：检索 + 生成，对齐"首token<2s"）
+    request_id = uuid4()  # M9：本请求唯一 id
+
+    async def _audit_async(**kw) -> None:
+        # M9 #2：stream 是 async gen，直接同步 log_audit 会阻塞事件循环、串行化并发 SSE 流
+        # 并拖慢 done——审计写走线程池（对齐 _run_chat 的 run_in_threadpool 整链）。
+        note_audit(await run_in_threadpool(lambda: log_audit(_components.session_local, **kw)))
+
     # §6.3 项1：流式入口注入检测（stream 不经 _run_chat，须独立守卫 + 补审计留痕）
     inj = detect_injection(req.query)
     if inj.blocked:
-        from authz.audit import log_audit
-
         log.info("项1 拦截注入 query（stream）：rule=%s", inj.rule_id)
-        log_audit(
-            _components.session_local,
+        record_denial("injection_blocked")  # M9
+        await _audit_async(
             user_id=req.user_id,
             action="denied",
             query_text=req.query,
             denied=True,
+            request_id=request_id,
         )
-        yield _sse("refused", {"answer": INJECTION_BLOCKED, "denied_reason": "injection_blocked"})
+        yield _sse(
+            "refused",
+            {
+                "answer": INJECTION_BLOCKED,
+                "denied_reason": "injection_blocked",
+                "request_id": str(request_id),
+            },
+        )
         return
     session = _components.session_local()
     # retrieve 段（线程池同步）——retrieve 完成后 session 即可关闭（generate/verify 不碰 PG）
@@ -534,20 +700,41 @@ async def _stream_chat(req: ChatRequest) -> AsyncIterator[str]:
         session.close()
         yield _sse("error", {"reason": "retrieval_unavailable"})
         return
-    session.close()
-
-    # 拒答：检索无有效结果 → refused 事件（早发，不进入生成）
+    record_acl_filtered(result.n_acl_filtered)  # M9：越权剔除候选数
+    # 拒答：检索无有效结果 → refused 事件（早发，不进入生成，不构造 chunks 不泄漏命中）
     if result.refused:
-        yield _sse("refused", {"answer": refusal_message(result)})
+        session.close()
+        record_denial("refused")  # M9
+        # M9：流式拒答补审计（原 stream 只审注入，此处补齐 refused）
+        await _audit_async(
+            user_id=req.user_id,
+            action="denied",
+            query_text=req.query,
+            latency_ms=int((time.perf_counter() - _req_start) * 1000),
+            denied=True,
+            request_id=request_id,
+        )
+        yield _sse(
+            "refused",
+            {
+                "answer": refusal_message(result),
+                "truncated_by_acl": result.truncated_by_acl,
+                "request_id": str(request_id),
+            },
+        )
         return
-
-    # 编号→chunk 回溯（与 done 事件一起发，供前端从 [n] 回溯到 chunk_id）
-    chunks = [ChunkRefOut(chunk_id=h.chunk_id, doc_id=h.doc_id) for h in order_hits(result.hits)]
+    # 编号→chunk 回溯（与 done 事件一起发，供前端从 [n] 回溯到 chunk_id）。
+    # 富字段（密级/acl_groups）需查 PG——必须在 session 关闭前构造（审视：doc-meta 批量查，
+    # 一跳无 N+1）。
+    chunks = _chunks_for_answer(session, result)
+    session.close()
 
     messages = build_prompt(req.query, result.hits)
     collected: list[str] = []
     try:
         async for token in _components.generator.generate_stream(messages):
+            if not collected:  # M9：首 token 到达，记端到端首 token 延迟
+                FIRST_TOKEN_LATENCY.observe(time.perf_counter() - _req_start)
             collected.append(token)
             yield _sse("token", {"content": token})
     except (httpx.HTTPError, GeneratorError) as e:
@@ -562,9 +749,28 @@ async def _stream_chat(req: ChatRequest) -> AsyncIterator[str]:
     rv = review_output(raw_answer, req.query)
     if rv.violation:
         log.warning("项6 输出审查拦截（stream 后置）：category=%s", rv.category)
+        record_denial("output_blocked")  # M9
+        await _audit_async(
+            user_id=req.user_id,
+            action="denied",
+            query_text=req.query,
+            denied=True,
+            request_id=request_id,
+        )
         yield _sse("error", {"reason": "output_blocked", "category": rv.category})
         return
     verified = verify_answer(raw_answer, result.hits, nli_judge=_components.nli_judge)
+    # M9：流式成功作答补审计（answer 只留 sha256 摘要）+ 回链 request_id
+    await _audit_async(
+        user_id=req.user_id,
+        action="query",
+        query_text=req.query,
+        answer_sha256=answer_digest(raw_answer),
+        model="chat-main",
+        latency_ms=int((time.perf_counter() - _req_start) * 1000),
+        denied=False,
+        request_id=request_id,
+    )
     yield _sse(
         "done",
         {
@@ -580,6 +786,7 @@ async def _stream_chat(req: ChatRequest) -> AsyncIterator[str]:
             ],
             "chunks": [c.model_dump() for c in chunks],
             "n_degraded": verified.n_degraded,
+            "request_id": str(request_id),
         },
     )
 
@@ -592,3 +799,72 @@ async def chat_stream_endpoint(req: ChatRequest):
     只推正文 content（reasoning_content 丢弃）；引用后校验留 done 事件后整段做。
     """
     return StreamingResponse(_stream_chat(req), media_type="text/event-stream")
+
+
+# ── M9 §10.2：反馈闭环 ──
+
+
+class FeedbackRequest(BaseModel):
+    """用户反馈（👍/👎 + 纠错 + 备注）。request_id 来自 /chat|/retrieve 响应，回链快照。
+
+    身份沿用现状（body user_id，与其它端点一致；真登录待自服务层）。
+    note/bad_reason 是自由文本但仅**存储**、不进任何 prompt/检索——无注入执行面（长度设上限防滥用）。
+    """
+
+    request_id: str = Field(..., max_length=64)
+    user_id: str
+    rating: int = Field(..., description="+1 👍 / -1 👎（非 0；其它值归一为符号）")
+    bad_reason: str | None = Field(None, max_length=64)
+    wrong_ref_n: int | None = Field(None, ge=1, le=50)  # 纠错：第几个 [n] 引用错
+    note: str | None = Field(None, max_length=2000)
+
+
+class FeedbackResponse(BaseModel):
+    ok: bool
+    feedback_id: int | None = None
+
+
+def _run_feedback(req: FeedbackRequest) -> FeedbackResponse:
+    """写一条 feedback 行（append-only）。request_id 回链 audit_log 快照（月度评审用）。
+
+    脏 request_id（非 UUID）仍记反馈、只是无法回链快照（不因用户输入拒服务）。
+    """
+    from uuid import UUID
+
+    from ingest.models import Feedback
+    from retrieval.metrics import record_feedback
+
+    _components.ensure()
+    rating = 1 if req.rating > 0 else -1  # 归一为符号（拒绝 rating=5 之类脏值放大）
+    try:
+        rid = UUID(req.request_id) if req.request_id else None
+    except ValueError:
+        rid = None  # 脏 request_id：仍记反馈，无法回链快照（best-effort）
+    session = _components.session_local()
+    try:
+        fb = Feedback(
+            request_id=rid,
+            user_id=req.user_id,
+            rating=rating,
+            bad_reason=req.bad_reason,
+            wrong_ref_n=req.wrong_ref_n,
+            note=req.note,
+        )
+        session.add(fb)
+        session.commit()
+        record_feedback(rating)
+        return FeedbackResponse(ok=True, feedback_id=fb.id)
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@app.post("/feedback", response_model=FeedbackResponse)
+async def feedback_endpoint(req: FeedbackRequest) -> FeedbackResponse:
+    """提交答案反馈（M9 §10.2）。写 feedback 表，经 request_id 回链 audit_log 全链路快照。
+
+    同步 DB 写在线程池跑。差评(rating<0)带 bad_reason/wrong_ref_n 是月度评审补 golden 的输入。
+    """
+    return await run_in_threadpool(_run_feedback, req)

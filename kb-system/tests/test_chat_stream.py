@@ -36,10 +36,21 @@ def _hit(chunk_id: str, score: float, text: str, parent_text: str = "") -> Retri
 
 
 class _DummySession:
-    """假 PG session（流式测试不碰 PG，retrieve 已 mock）。"""
+    """假 PG session（流式测试不碰 PG，retrieve 已 mock）。
+
+    execute 支持 _chunks_for_answer 的 doc-meta 查询（_stream_chat 现补齐富字段）：
+    返回空结果——测试 doc_id 非真实行，落默认 classification=0/acl_groups=[]（审视 _load_doc_meta）。
+    """
+
+    class _Result:
+        def all(self) -> list:  # type: ignore[no-untyped-def]
+            return []
 
     def close(self) -> None:
         pass
+
+    def execute(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return self._Result()
 
 
 def _req() -> ChatRequest:
@@ -136,7 +147,10 @@ def test_stream_token_events_have_content_field(monkeypatch) -> None:  # type: i
 
 
 def test_stream_refused_event_emitted(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    """Phase 2c：检索 refused → 第一个且唯一事件是 refused，无 token/done。"""
+    """Phase 2c：检索 refused → 第一个且唯一事件是 refused，无 token/done。
+
+    truncated_by_acl 结构化子因随 refused 事件透出（F1/F2，前端不再靠 answer 文本匹配）。
+    """
 
     def fake_retrieve(req, session):  # type: ignore[no-untyped-def]
         return RetrieveResult(hits=[], refused=True, truncated_by_acl=False, n_candidates=5)
@@ -147,6 +161,21 @@ def test_stream_refused_event_emitted(monkeypatch) -> None:  # type: ignore[no-u
     assert events[0]["event"] == "refused"
     assert "answer" in events[0]
     assert "未找到" in events[0]["answer"]
+    assert events[0]["truncated_by_acl"] is False
+
+
+def test_stream_refused_acl_scoped_carries_flag(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """refused + truncated_by_acl=True → refused 事件带 truncated_by_acl=True（权限受限子因）。"""
+
+    def fake_retrieve(req, session):  # type: ignore[no-untyped-def]
+        return RetrieveResult(hits=[], refused=True, truncated_by_acl=True, n_candidates=5)
+
+    _patch_components(monkeypatch, FakeGenerator(), fake_retrieve)
+    events = _parse_sse(_run_stream(_req()))
+    assert len(events) == 1
+    assert events[0]["event"] == "refused"
+    assert events[0]["truncated_by_acl"] is True
+    assert "权限" in events[0]["answer"] or "访问" in events[0]["answer"]
 
 
 # ── error 事件：生成失败 / 检索失败 ──

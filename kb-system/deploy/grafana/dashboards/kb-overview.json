@@ -1,0 +1,90 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "schemaVersion": 39,
+  "title": "KB 可信问答 · 总览（M9 §10.1）",
+  "tags": ["kb-system", "m9"],
+  "time": { "from": "now-1h", "to": "now" },
+  "refresh": "15s",
+  "templating": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "服务/依赖存活 (up)",
+      "gridPos": { "h": 5, "w": 8, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "fieldConfig": { "defaults": { "mappings": [ { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } } ] }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value_and_name" },
+      "targets": [ { "refId": "A", "expr": "up", "legendFormat": "{{job}}", "instant": true, "datasource": { "type": "prometheus", "uid": "prometheus-ds" } } ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "对账差异 |PG-Milvus|",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "fieldConfig": { "defaults": { "thresholds": { "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "none" },
+      "targets": [ { "refId": "A", "expr": "kb_reconcile_diff", "instant": true, "datasource": { "type": "prometheus", "uid": "prometheus-ds" } } ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "审计写失败(1h)",
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "fieldConfig": { "defaults": { "thresholds": { "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } }, "overrides": [] },
+      "options": { "colorMode": "background", "graphMode": "none" },
+      "targets": [ { "refId": "A", "expr": "sum(increase(kb_audit_write_fail_total[1h]))", "instant": true, "datasource": { "type": "prometheus", "uid": "prometheus-ds" } } ]
+    },
+    {
+      "id": 4,
+      "type": "piechart",
+      "title": "反馈 👍/👎（累计）",
+      "gridPos": { "h": 5, "w": 8, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "options": { "legend": { "displayMode": "list", "placement": "right" } },
+      "targets": [ { "refId": "A", "expr": "sum(kb_feedback_total) by (rating)", "legendFormat": "{{rating}}", "instant": true, "datasource": { "type": "prometheus", "uid": "prometheus-ds" } } ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "QPS（按端点）",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "targets": [ { "refId": "A", "expr": "sum(rate(kb_requests_total[1m])) by (endpoint)", "legendFormat": "{{endpoint}}", "datasource": { "type": "prometheus", "uid": "prometheus-ds" } } ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "p95 端到端延迟（按端点）",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [ { "refId": "A", "expr": "histogram_quantile(0.95, sum(rate(kb_request_latency_seconds_bucket[5m])) by (le, endpoint))", "legendFormat": "p95 {{endpoint}}", "datasource": { "type": "prometheus", "uid": "prometheus-ds" } } ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "拒答/安全（按原因，越权·注入·拒答）",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(kb_denied_total[5m])) by (reason)", "legendFormat": "{{reason}}", "datasource": { "type": "prometheus", "uid": "prometheus-ds" } },
+        { "refId": "B", "expr": "sum(rate(kb_acl_filtered_total[5m]))", "legendFormat": "acl_filtered(候选/s)", "datasource": { "type": "prometheus", "uid": "prometheus-ds" } }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "流式首 token p95",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
+      "datasource": { "type": "prometheus", "uid": "prometheus-ds" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [ { "refId": "A", "expr": "histogram_quantile(0.95, sum(rate(kb_first_token_seconds_bucket[5m])) by (le))", "legendFormat": "首 token p95", "datasource": { "type": "prometheus", "uid": "prometheus-ds" } } ]
+    }
+  ]
+}

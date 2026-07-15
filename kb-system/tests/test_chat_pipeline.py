@@ -34,7 +34,7 @@ def _hit(chunk_id: str, score: float, text: str, parent_text: str = "") -> Retri
 
 
 def test_chat_refused_acl_scoped() -> None:
-    """refused + truncated_by_acl → 拒答文案（ACL 收窄）+ denied=True。"""
+    """refused + truncated_by_acl → 拒答文案（ACL 收窄）+ denied=True + 结构化子因。"""
     result = RetrieveResult(hits=[], refused=True, truncated_by_acl=True, n_candidates=10)
     resp = _chat_core(result, "q", FakeGenerator(), nli_judge=None)
     assert resp.denied
@@ -42,16 +42,19 @@ def test_chat_refused_acl_scoped() -> None:
     assert resp.citations == []
     # 审视 I5：denied 时不泄漏检索命中（对齐 generation_unavailable 分支）
     assert resp.chunks == []
+    # 审视 F1/F2：结构化子因透出，避免前端靠 answer 文本匹配
+    assert resp.truncated_by_acl is True
 
 
 def test_chat_refused_no_content() -> None:
-    """refused + 无 ACL 截断 → 真无内容文案。"""
+    """refused + 无 ACL 截断 → 真无内容文案 + truncated_by_acl=False。"""
     result = RetrieveResult(hits=[], refused=True, truncated_by_acl=False, n_candidates=5)
     resp = _chat_core(result, "q", FakeGenerator(), nli_judge=None)
     assert resp.denied
     assert "未找到" in resp.answer
     # 审视 I5：denied 时不泄漏检索命中
     assert resp.chunks == []
+    assert resp.truncated_by_acl is False
 
 
 # ── 正常生成分支（真 FakeGenerator → verify 链路）──
@@ -141,6 +144,71 @@ def test_chat_response_chunks_traceable() -> None:
     for c in resp.citations:
         for r in c.refs:
             assert 1 <= r <= len(resp.chunks)
+
+
+def test_chat_response_chunk_fields_infra_free() -> None:
+    """session=None（infra-free 注入路径）时 chunks 只落标识，富字段走默认值（审视 S3/S6）。
+
+    证据抽屉富字段（chunk_type/score/text/classification/acl_groups）由线上 session 补齐；
+    单元测试无 PG，新字段有默认值不破坏既有断言（向后兼容）。
+    """
+    hits = [_hit("c1", 0.9, "研发费用为100万元")]
+    result = RetrieveResult(hits=hits, refused=False, n_candidates=10)
+    resp = _chat_core(result, "q", FakeGenerator(), nli_judge=None, session=None)
+    assert len(resp.chunks) == 1
+    chunk = resp.chunks[0]
+    assert chunk.chunk_id == "c1"
+    # infra-free：富字段保持默认（前端能优雅渲染，不报缺字段）
+    assert chunk.chunk_type == ""
+    assert chunk.score == 0.0
+    assert chunk.classification == 0
+    assert chunk.acl_groups == []
+
+
+def test_chat_response_chunk_fields_enriched() -> None:
+    """session 在线时 chunks 富字段由 RetrievedChunk + Document doc-meta 批量回查补齐。
+
+    覆盖 _chunks_for_answer 的 happy-path：doc_meta 命中时 classification/acl_groups 正确映射，
+    chunk_type/score/text/parent_text 来自 RetrievedChunk。这是前端证据抽屉的核心交付物。
+    """
+    from uuid import UUID, uuid4
+
+    doc_id = uuid4()
+    hits = [
+        RetrievedChunk(
+            chunk_id=str(uuid4()),
+            doc_id=str(doc_id),
+            score=0.82,
+            chunk_type="table",
+            text="组件出货约300GW",
+            parent_text="2024年经营情况",
+        )
+    ]
+    result = RetrieveResult(hits=hits, refused=False, n_candidates=10)
+
+    class _EnrichedSession:
+        """session.execute 返回一行 doc_meta（命中），模拟 _load_doc_meta 的 SELECT。"""
+
+        class _Rows:
+            def all(self):  # type: ignore[no-untyped-def]
+                # (doc_id, classification, acl_groups) —— 对齐 select 列序
+                return [(doc_id, 2, ["grp_finance"])]
+
+        def execute(self, *a, **kw):  # type: ignore[no-untyped-def]
+            return self._Rows()
+
+    resp = _chat_core(
+        result, "q", FakeGenerator(), nli_judge=None, session=_EnrichedSession()
+    )
+    assert len(resp.chunks) == 1
+    chunk = resp.chunks[0]
+    assert chunk.chunk_type == "table"
+    assert chunk.score == 0.82
+    assert chunk.text == "组件出货约300GW"
+    assert chunk.parent_text == "2024年经营情况"
+    assert chunk.classification == 2  # L2 核心，来自 Document
+    assert chunk.acl_groups == ["grp_finance"]  # 来自 Document
+    assert isinstance(UUID(chunk.chunk_id), UUID)  # chunk_id 仍是合法标识
 
 
 # ── 审视 M1/M6：ChatRequest 字段约束 ──

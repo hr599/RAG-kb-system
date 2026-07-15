@@ -202,6 +202,8 @@ class AuditLog(Base):
     # （§5.36 真跑发现）。改 INET + sqlite Text 变体，与 DB schema 一致、跨库兼容。
     client_ip: Mapped[str | None] = mapped_column(INET().with_variant(Text(), "sqlite"))
     denied: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # M9 §10.2：每请求唯一 id，供 feedback 回链本行取全链路快照（migration 0006 加列）
+    request_id: Mapped[UUID | None] = mapped_column(Uuid, index=True)
 
 
 class ParseFailure(Base):
@@ -274,6 +276,29 @@ class JobLog(Base):
     detail: Mapped[str | None] = mapped_column(Text)
 
 
+class Feedback(Base):
+    """用户反馈（M9 §10.2 反馈闭环 / 设计 §8.5）。只追加。
+
+    通过 request_id 回链 audit_log 取全链路快照（query_text / retrieved_chunk_ids /
+    answer_sha256）——反馈本身只存"评价"，快照复用 audit_log，不重复落 prompt/答案全文。
+    差评(rating=-1)带 bad_reason + 可选 wrong_ref_n（纠错指哪个 [n] 引用错），是月度评审
+    定位根因、补 golden 的输入（见 eval/_feedback_cycle.py）。migration 0006 建表。
+    """
+
+    __tablename__ = "feedback"
+
+    id: Mapped[int] = mapped_column(BigIntIdentity, primary_key=True, autoincrement=True)
+    # 回链 audit_log.request_id（同一请求）；索引供 /feedback 查快照
+    request_id: Mapped[UUID | None] = mapped_column(Uuid, index=True)
+    user_id: Mapped[str | None] = mapped_column(Text)
+    rating: Mapped[int] = mapped_column(SmallInteger, nullable=False)  # +1 👍 / -1 👎
+    # 差评根因分类：wrong_citation / missing_info / hallucination / off_topic / other
+    bad_reason: Mapped[str | None] = mapped_column(Text)
+    wrong_ref_n: Mapped[int | None] = mapped_column(Integer)  # 纠错：哪个 [n] 引用错
+    note: Mapped[str | None] = mapped_column(Text)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 __all__ = [
     "AuditLog",
     "Base",
@@ -281,6 +306,7 @@ __all__ = [
     "CleaningDiscard",
     "DocAcl",
     "Document",
+    "Feedback",
     "JobLog",
     "ParseFailure",
     "UserGroup",

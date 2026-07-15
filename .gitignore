@@ -35,3 +35,14 @@ data/
 logs/
 *.bin
 *.safetensors
+
+# ── 设计交付（给答辩/实现看，不入库）─────────────────────────
+frontend-design.md
+*-设计草图.md
+
+# ── 本地运维脚本 / 探针临时产物（会话内生成，不入库）──────────
+_reclaim_vhdx.ps1
+_rebuild_supervisor.sh
+.milvus_rebuild.ckpt
+kb-system/_*.json
+compact_vhdx.txt

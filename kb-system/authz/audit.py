@@ -24,6 +24,7 @@ import hashlib
 import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from ingest.models import AuditLog
 
@@ -57,6 +58,7 @@ def log_audit(
     latency_ms: int | None = None,
     client_ip: str | None = None,
     denied: bool = False,
+    request_id: str | UUID | None = None,
 ) -> bool:
     """追加一条审计行。用独立 session（新建→INSERT→commit→close），best-effort。
 
@@ -74,6 +76,8 @@ def log_audit(
 
     chunk_ids = [str(c) for c in retrieved_chunk_ids] if retrieved_chunk_ids else None
     try:
+        # 脏 str request_id 的 UUID 强转也放进 try——审计 best-effort，不反噬业务（审视 M9 nit）
+        rid = UUID(request_id) if isinstance(request_id, str) else request_id
         session = session_factory()
         try:
             session.add(
@@ -87,6 +91,7 @@ def log_audit(
                     latency_ms=latency_ms,
                     client_ip=client_ip,
                     denied=denied,
+                    request_id=rid,
                 )
             )
             session.commit()
@@ -95,7 +100,10 @@ def log_audit(
             session.close()
     except Exception:  # noqa: BLE001 — 审计写失败告警但不反噬业务（§6.4"写入失败即告警"）
         logger.error(
-            "审计写入失败（告警）: action=%s user=%s denied=%s", action, user_id, denied,
+            "审计写入失败（告警）: action=%s user=%s denied=%s",
+            action,
+            user_id,
+            denied,
             exc_info=True,
         )
         return False

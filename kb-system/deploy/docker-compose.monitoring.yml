@@ -1,0 +1,60 @@
+# 监控栈 overlay（M9 §10.1）—— 按需起，不常驻（本机 16G OOM 敏感）。
+#
+# 与 infra 合并起（同一 compose 项目 → 同一默认网络 deploy_default，服务名 milvus/elasticsearch 互通）：
+#   docker compose -f docker-compose.infra.yml -f docker-compose.monitoring.yml up -d prometheus grafana es-exporter
+# 演示完只停监控（保留 infra）：
+#   docker compose -f docker-compose.infra.yml -f docker-compose.monitoring.yml stop prometheus grafana es-exporter
+#
+# 应用（run_server.py）跑在**宿主**，故 prometheus 经 host.docker.internal:8000 抓 /metrics。
+# 无 alertmanager：告警规则在 Prometheus /alerts 页可见 pending→firing（演练足够）；
+# 通知路由（邮件/钉钉）需 alertmanager，属生产运维态，本阶段不起。
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: deploy-prometheus-1
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: deploy-grafana-1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: light
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  # ES 无原生 Prometheus /metrics（9200 只有 JSON _stats）；用官方 exporter 转（ES 有 basic auth）。
+  es-exporter:
+    image: quay.io/prometheuscommunity/elasticsearch-exporter:v1.7.0
+    container_name: deploy-es-exporter-1
+    command:
+      - '--es.uri=http://elastic:${ELASTICSEARCH_PASSWORD:-change-me}@elasticsearch:9200'
+      - '--es.all'
+    ports:
+      - "9114:9114"
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  grafana_data:

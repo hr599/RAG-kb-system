@@ -33,6 +33,8 @@ dependencies = [
     "python-multipart>=0.0.9",
     # chunk 级近似去重（clean.dedup，M3 起真实运行；MinHash+LSH，纯 Python）
     "datasketch>=1.6",
+    # M9 监控：应用内 Prometheus 指标 + /metrics 端点（纯内存计数，零外部依赖）
+    "prometheus-client>=0.20",
 ]
 
 [project.optional-dependencies]

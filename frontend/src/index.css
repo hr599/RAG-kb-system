@@ -1,0 +1,72 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* 设计令牌 "Slate & Seal"（frontend-design.md §1）。
+   值用空格分隔 RGB 三元组，配合 Tailwind rgb(var(--x) / <alpha-value>) 做 alpha 合成。*/
+:root,
+[data-theme="light"] {
+  --paper: 244 246 249; /* #F4F6F9 冷石板纸 */
+  --surface: 255 255 255; /* #FFFFFF */
+  --surface-sunken: 235 239 244; /* #EBEFF4 */
+  --ink: 22 35 59; /* #16233B 深石板蓝黑 */
+  --ink-muted: 90 103 128; /* #5A6780 */
+  --hairline: 220 227 236; /* #DCE3EC */
+  --seal: 192 57 43; /* #C0392B 印章朱 */
+  --verify: 14 124 107; /* #0E7C6B 有据✓ teal */
+  --amber: 183 121 31; /* #B7791F 权限/降级 */
+  --focus: 45 108 223; /* #2D6CDF 键盘焦点环 */
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --paper: 14 21 38; /* #0E1526 夜间档案室 */
+  --surface: 22 31 51; /* #161F33 */
+  --surface-sunken: 11 18 32; /* #0B1220 */
+  --ink: 231 236 243; /* #E7ECF3 */
+  --ink-muted: 138 151 176; /* #8A97B0 */
+  --hairline: 38 50 74; /* #26324A */
+  --seal: 229 83 61; /* #E5533D */
+  --verify: 43 184 156; /* #2BB89C */
+  --amber: 224 168 62; /* #E0A83E */
+  --focus: 90 147 255; /* #5A93FF */
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    @apply bg-paper text-ink font-body text-base antialiased;
+    font-feature-settings: "tnum" on; /* Mono 数字半角对齐（§1.2） */
+  }
+  /* 键盘焦点环统一（§6 无障碍） */
+  :focus-visible {
+    @apply outline-none ring-2 ring-focus ring-offset-1 ring-offset-paper;
+  }
+}
+
+@layer utilities {
+  /* 降级句的 amber 底（句级校验印，§3.3） */
+  .degraded-sentence {
+    @apply rounded-seal bg-amber/10 px-1 -mx-0.5;
+  }
+  /* 证据链高亮：点 [n] 时答案句的左边框（§4 签名） */
+  .chain-active {
+    @apply border-l-2 border-focus pl-2 -ml-2;
+  }
+}
+
+/* 尊重 prefers-reduced-motion：关打字机光标闪 + 抽屉滑入（§6） */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -26,7 +26,7 @@ from authz.auth import (
     verify_password,
 )
 from authz.core import User
-from ingest.models import Group, UserAccount, UserGroup
+from ingest.models import Document, Group, UserAccount, UserGroup
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -274,7 +274,7 @@ async def remove_user_group(
         sess.delete(ug)
         sess.commit()
     log_audit(
-        sess, user_id=admin.user_id, action="acl_change", query_text=f"[remove {user_id}←{group_id}]"
+        _audit_sm(), user_id=admin.user_id, action="acl_change", query_text=f"[remove {user_id}←{group_id}]"
     )
     sess.refresh(row)
     return _user_out(sess, row)
@@ -326,6 +326,338 @@ async def delete_group(group_id: str, admin: AdminUser, sess: SessionDep) -> dic
     sess.commit()
     log_audit(_audit_sm(), user_id=admin.user_id, action="acl_change", query_text=f"[delete_group {group_id}]")
     return {"ok": True}
+
+
+# ── /documents 文档上传与入库（模块 C，can_upload gate；版本治理 模块 D）──
+
+
+def _session_for_user_check():
+    """can_upload 检查用的 session（从 _components 取，调用方负责 close）。"""
+    from retrieval.main import _components
+
+    _components.ensure()
+    return _components.session_local()
+
+
+def _compute_logical_key(tenant_id: str, group: str, filename: str) -> str:
+    """logical_key = sha256(tenant_id + target_group + normalized_filename)（草图 §6.3）。
+
+    同组传同名文件即视为新版本。filename 规范化（小写、去多余空白）降低大小写/空格抖动。
+    审视 N3：group 传入前已由调用方取 groups[0]（首个目标组），此处不再排序——
+    调用方保证首个组稳定（_parse_target_groups 保留输入顺序，上传者组优先）。
+    """
+    import hashlib
+
+    norm = " ".join(filename.strip().lower().split())
+    return hashlib.sha256(f"{tenant_id}|{group}|{norm}".encode()).hexdigest()
+
+
+class DocumentOut(BaseModel):
+    doc_id: str
+    logical_key: str
+    version: int
+    is_current: bool
+    status: str
+    filename: str | None = None
+    classification: int
+    acl_groups: list[str] = []
+    owner_id: str | None = None
+    source: str
+    size_bytes: int | None = None
+    mime: str | None = None
+    created_at: str | None = None
+
+
+class VersionInfo(BaseModel):
+    is_version: bool
+    old_doc_id: str | None = None
+    old_version: int | None = None
+    new_version: int | None = None
+
+
+class UploadResponse(BaseModel):
+    doc_id: str
+    job_id: str | None = None
+    status: str  # queued | duplicate
+    version_info: VersionInfo | None = None
+
+
+class JobOut(BaseModel):
+    job_id: str
+    doc_id: str
+    status: str
+    error: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+def _doc_out(d) -> DocumentOut:  # type: ignore[no-untyped-def]
+    """Document ORM 行 → DocumentOut。filename 从 uri 取（上传端点存文件名到 uri）。"""
+    return DocumentOut(
+        doc_id=str(d.doc_id),
+        logical_key=d.logical_key,
+        version=d.version,
+        is_current=d.is_current,
+        status=d.status,
+        filename=d.uri,
+        classification=d.classification,
+        acl_groups=list(d.acl_groups or []),
+        owner_id=d.owner_id,
+        source=d.source,
+        size_bytes=d.size_bytes,
+        mime=d.mime,
+        created_at=d.created_at.isoformat() if d.created_at else None,
+    )
+
+
+def _parse_target_groups(form_groups: str | None, default_groups: list[str]) -> list[str]:
+    """解析 target_groups 表单字段。空则用上传者组（红线3：默认仅本组可见）。"""
+    if form_groups:
+        return [g.strip() for g in form_groups.split(",") if g.strip()]
+    return default_groups[:1] if default_groups else []
+
+
+@router.post("/documents", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
+async def upload_document(
+    user: CurrentUser,
+    sess: SessionDep,
+    file: UploadFile = File(...),  # noqa: B008 — FastAPI 文件上传官方范式，必须用 File() 默认值
+    target_groups: str = Form(None),  # noqa: B008
+    classification: int = Form(0),  # noqa: B008
+    parent_doc_id: str = Form(None),  # noqa: B008
+) -> UploadResponse:
+    """上传文档到组，触发异步入库管线（模块 C + 版本治理 模块 D）。
+
+    红线3（投毒面收敛）：can_upload gate + acl_groups 默认[上传者组]，仅本人/本组可检索。
+    红线1（公开语料）：dev 期用户自律传公开/合成 PDF，端点不校验内容来源。
+    版本检测（草图 §6.2）：默认按 logical_key=hash(tenant+group+filename) 判同逻辑文档；
+    parent_doc_id 显式指定时取该文档的 logical_key（更精确）。
+    """
+    # 红线3：can_upload gate
+    check_sess = _session_for_user_check()
+    try:
+        row = check_sess.scalar(select(UserAccount).where(UserAccount.user_id == user.user_id))
+        if row is None or not row.can_upload:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无上传权限")
+    finally:
+        check_sess.close()
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="文件为空")
+    filename = file.filename or "upload.bin"
+
+    groups = _parse_target_groups(target_groups, user.groups)
+    if not groups:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="无目标组（上传者未归属任何组）"
+        )
+
+    # logical_key：显式父文档 → 取其 logical_key；否则按文件名自动算（草图 §6.3）
+    if parent_doc_id:
+        parent = sess.get(Document, parent_doc_id)
+        if parent is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="父文档不存在")
+        logical_key = parent.logical_key
+    else:
+        logical_key = _compute_logical_key(user.tenant_id, groups[0], filename)
+
+    from ingest.config import get_settings
+    from ingest.reingest import reingest_doc
+    from ingest.storage import MinioRawStorage
+
+    # raw 层存储（kb-raw bucket）。_components 只暴露 parsed 层 storage，raw 需独立建。
+    raw_storage = MinioRawStorage(get_settings())
+
+    r = reingest_doc(
+        session=sess,
+        storage=raw_storage,
+        content=content,
+        filename=filename,
+        logical_key=logical_key,
+        tenant_id=user.tenant_id,
+        target_groups=groups,
+        classification=classification,
+        uploader_id=user.user_id,
+    )
+
+    # 文件名存到 uri（供列表展示；uri 列原作 source_uri/血缘用，此处复用）
+    doc = sess.get(Document, r.doc_id)
+    if doc is not None and not doc.uri:
+        doc.uri = filename
+        sess.commit()
+
+    # 审计
+    log_audit(
+        _audit_sm(),
+        user_id=user.user_id,
+        action="admin_op",
+        query_text=f"[upload {filename} doc={r.doc_id} status={r.status} groups={groups}]",
+    )
+
+    if r.status == "duplicate":
+        return UploadResponse(doc_id=str(r.doc_id), status="duplicate")
+
+    # 启动异步入库管线
+    from ingest.tasks import start_pipeline_task
+
+    job_id = start_pipeline_task(
+        doc_id=r.doc_id, needs_switch=r.needs_switch, old_doc_id=r.old_doc_id
+    )
+
+    version_info = None
+    if r.status == "new_version":
+        version_info = VersionInfo(
+            is_version=True,
+            old_doc_id=str(r.old_doc_id) if r.old_doc_id else None,
+            old_version=r.old_version,
+            new_version=r.new_version,
+        )
+
+    return UploadResponse(
+        doc_id=str(r.doc_id), job_id=job_id, status="queued", version_info=version_info
+    )
+
+
+@router.get("/documents", response_model=list[DocumentOut])
+async def list_documents(
+    user: CurrentUser,
+    sess: SessionDep,
+    mine: bool = False,
+    group: str | None = None,
+    status_filter: str | None = None,
+    limit: int = 100,
+) -> list[DocumentOut]:
+    """列文档。mine=true 过滤 owner_id=当前用户；group 过滤 acl_groups 含某组。
+
+    权限：仅列当前用户可见的（owner 或 acl_groups 与 user.groups 交集非空）。
+    """
+    stmt = select(Document).where(Document.is_current.is_(True))
+    if mine:
+        stmt = stmt.where(Document.owner_id == user.user_id)
+    elif group:
+        # acl_groups 是 ARRAY，用 contains 过滤（PG 方言）
+        stmt = stmt.where(Document.acl_groups.any(group))
+    else:
+        # 默认：owner 是我，或 acl_groups 与我的组有交集
+        my_groups = set(user.groups)
+        if my_groups:
+            from sqlalchemy import or_
+
+            conds = [Document.owner_id == user.user_id]
+            for g in my_groups:
+                conds.append(Document.acl_groups.any(g))
+            stmt = stmt.where(or_(*conds))
+        else:
+            stmt = stmt.where(Document.owner_id == user.user_id)
+    if status_filter:
+        stmt = stmt.where(Document.status == status_filter)
+    stmt = stmt.order_by(Document.created_at.desc()).limit(min(limit, 500))
+    rows = sess.scalars(stmt).all()
+    return [_doc_out(d) for d in rows]
+
+
+@router.get("/documents/{doc_id}", response_model=DocumentOut)
+async def get_document(doc_id: str, user: CurrentUser, sess: SessionDep) -> DocumentOut:
+    """文档详情。权限校验：owner 或 acl_groups 与 user.groups 交集非空。"""
+    d = sess.get(Document, doc_id)
+    if d is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    # 权限：owner 或组交集
+    doc_groups = set(d.acl_groups or [])
+    if d.owner_id != user.user_id and not (doc_groups & set(user.groups)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该文档")
+    return _doc_out(d)
+
+
+@router.get("/documents/{doc_id}/status")
+async def get_document_status(
+    doc_id: str, user: CurrentUser, sess: SessionDep
+) -> dict:
+    """入库进度：doc.status + job 进度（job 在内存 registry，重启即丢）。"""
+    d = sess.get(Document, doc_id)
+    if d is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    doc_groups = set(d.acl_groups or [])
+    if d.owner_id != user.user_id and not (doc_groups & set(user.groups)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该文档")
+    from uuid import UUID
+
+    from ingest.tasks import list_jobs_by_doc
+
+    jobs = [JobOut(**j.to_dict()) for j in list_jobs_by_doc(UUID(doc_id))]
+    return {
+        "doc_id": str(d.doc_id),
+        "status": d.status,
+        "version": d.version,
+        "is_current": d.is_current,
+        "jobs": [j.model_dump() for j in jobs],
+    }
+
+
+@router.get("/documents/{doc_id}/versions", response_model=list[DocumentOut])
+async def list_document_versions(
+    doc_id: str, user: CurrentUser, sess: SessionDep
+) -> list[DocumentOut]:
+    """版本历史：同 logical_key 所有版本（含旧版 is_current=false）。"""
+    d = sess.get(Document, doc_id)
+    if d is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    doc_groups = set(d.acl_groups or [])
+    if d.owner_id != user.user_id and not (doc_groups & set(user.groups)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该文档")
+    rows = sess.scalars(
+        select(Document)
+        .where(Document.logical_key == d.logical_key)
+        .order_by(Document.version.desc())
+    ).all()
+    return [_doc_out(r) for r in rows]
+
+
+@router.post("/documents/{doc_id}/retry", response_model=UploadResponse)
+async def retry_document(
+    doc_id: str, user: CurrentUser, sess: SessionDep
+) -> UploadResponse:
+    """重跑入库管线（failed 时）。红线3：can_upload gate。"""
+    check_sess = _session_for_user_check()
+    try:
+        row = check_sess.scalar(select(UserAccount).where(UserAccount.user_id == user.user_id))
+        if row is None or not row.can_upload:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无上传权限")
+    finally:
+        check_sess.close()
+
+    d = sess.get(Document, doc_id)
+    if d is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    doc_groups = set(d.acl_groups or [])
+    if d.owner_id != user.user_id and not (doc_groups & set(user.groups)):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="无权访问该文档")
+
+    from ingest.tasks import start_pipeline_task
+
+    # 审视 B1：重试版本候选（is_current=False）时，必须现查"当前 logical_key 的 current 版"
+    # 作 old_doc_id——不能依赖内存 JobRecord（进程重启即丢，且当前版可能已被别的上传顶替）。
+    # finalize_version_switch 会校验 old.is_current=True，所以查出的 old 必须确实是当前版。
+    needs_switch = not d.is_current
+    old_doc_id = None
+    if needs_switch:
+        cur = sess.scalar(
+            select(Document).where(
+                Document.logical_key == d.logical_key, Document.is_current.is_(True)
+            )
+        )
+        if cur is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="该文档是版本候选但找不到当前版（数据异常，无法切指针）",
+            )
+        old_doc_id = cur.doc_id
+    job_id = start_pipeline_task(
+        doc_id=d.doc_id, needs_switch=needs_switch, old_doc_id=old_doc_id
+    )
+    log_audit(_audit_sm(), user_id=user.user_id, action="admin_op", query_text=f"[retry doc={doc_id}]")
+    return UploadResponse(doc_id=str(d.doc_id), job_id=job_id, status="queued")
 
 
 __all__ = ["router"]

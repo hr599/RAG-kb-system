@@ -68,15 +68,22 @@ def index_one(
     vector_store: VectorStore,
     fulltext_store: FullTextStore,
     doc_id: UUID,
+    allow_not_current: bool = False,
 ) -> IndexResult:
-    """索引单个已切分文档（dense+sparse 向量 + 全文双写）。"""
+    """索引单个已切分文档（dense+sparse 向量 + 全文双文写）。
+
+    is_current 门禁（not_current → skip）默认生效：老版本不索引（对账基数只含 is_current）。
+    版本治理"先索引后切"（草图 §6.5.5）场景传 allow_not_current=True 绕过此门禁——
+    新版以 is_current=False 入库、先跑完管线 index 成功，再 finalize_version_switch 切指针。
+    此时 index_one 把候选版本的向量建好，切指针后即可被检索，消除"当前版无内容"窗口。
+    """
     result = IndexResult(doc_id=doc_id)
 
     doc = session.get(Document, doc_id)
     if doc is None:
         result.skipped, result.reason = True, "missing"
         return result
-    if not doc.is_current:
+    if not doc.is_current and not allow_not_current:
         # 老版本不索引（对账基数只含 is_current，progress §6 M3 / §7.5 R4）
         result.skipped, result.reason = True, "not_current"
         return result

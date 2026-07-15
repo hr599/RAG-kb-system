@@ -56,6 +56,7 @@ def ingest_one(
     acl_groups: list[str] | None = None,
     parent_uri: str | None = None,
     logical_key: str | None = None,
+    owner_id: str | None = None,
 ) -> IngestResult:
     """入库单个文档。
 
@@ -74,6 +75,7 @@ def ingest_one(
         logical_key: 逻辑文档键（版本治理身份键）。未提供则兜底取 sha256，
             退化为现状（每行独占一逻辑文档，version=1 永不 bump）；私有化由连接器
             提供真实业务键时版本治理激活（reingest 代码另写，此处仅入库新文档）。
+        owner_id: 上传者（自服务层模块 C）。连接器调用不传（None）。
 
     Returns:
         IngestResult：deduped=True 表示重复投递，未产生新行/新对象。
@@ -107,6 +109,7 @@ def ingest_one(
         status="ingested",
         parent_uri=parent_uri,
         logical_key=logical_key or sha,
+        owner_id=owner_id,
     )
     session.add(doc)
     session.flush()  # 拿到 server_default 生成的 doc_id

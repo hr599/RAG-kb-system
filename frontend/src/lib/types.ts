@@ -171,6 +171,80 @@ export interface CreateGroupRequest {
   description?: string;
 }
 
+// ── /documents（自服务层 §5 模块 C 上传 + §6 模块 D 版本治理，authz/router.py）──
+
+/** documents.status 合法取值（ingested→parsed→chunked→indexed | failed）。 */
+export type DocStatus =
+  | "ingested"
+  | "parsed"
+  | "chunked"
+  | "indexed"
+  | "failed";
+
+/** 后台管线 job 状态（tasks.py STAGES + failed）。done=管线完成。 */
+export type JobStatus =
+  | "queued"
+  | "parsing"
+  | "cleaning"
+  | "chunking"
+  | "indexing"
+  | "done"
+  | "failed";
+
+/** 文档出参（router.py DocumentOut）。 */
+export interface DocumentOut {
+  doc_id: string;
+  logical_key: string;
+  version: number;
+  is_current: boolean;
+  status: DocStatus;
+  filename: string | null; // 后端存 uri 列（复用），展示用
+  classification: number; // 0/1/2
+  acl_groups: string[];
+  owner_id: string | null;
+  source: string;
+  size_bytes: number | null;
+  mime: string | null;
+  created_at: string | null;
+}
+
+/** 版本治理信息（reingest_doc new_version 时返回）。 */
+export interface VersionInfo {
+  is_version: boolean;
+  old_doc_id: string | null;
+  old_version: number | null;
+  new_version: number | null;
+}
+
+/** 上传响应（router.py UploadResponse）。 */
+export interface UploadResponse {
+  doc_id: string;
+  job_id: string | null;
+  status: "queued" | "duplicate";
+  version_info: VersionInfo | null;
+}
+
+/** 后台 job 进度（tasks.py JobRecord.to_dict）。 */
+export interface JobOut {
+  job_id: string;
+  doc_id: string;
+  status: JobStatus;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  needs_switch: boolean;
+  old_doc_id: string | null;
+}
+
+/** GET /documents/{id}/status 响应。 */
+export interface DocumentStatusResponse {
+  doc_id: string;
+  status: DocStatus;
+  version: number;
+  is_current: boolean;
+  jobs: JobOut[];
+}
+
 // ── /retrieve（main.py:93-121） ──
 // 检索台模式用：只检索不生成，展示越权剔除指标 + hits。
 

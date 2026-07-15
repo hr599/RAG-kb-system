@@ -12,6 +12,8 @@ import type {
   ChatResponse,
   CreateGroupRequest,
   CreateUserRequest,
+  DocumentOut,
+  DocumentStatusResponse,
   FeedbackRequest,
   FeedbackResponse,
   GroupOut,
@@ -22,6 +24,7 @@ import type {
   PatchUserRequest,
   RetrieveRequest,
   RetrieveResponse,
+  UploadResponse,
 } from "./types";
 
 /** dev 走 vite proxy（/api → :8000），prod 同源或显式配。 */
@@ -216,4 +219,89 @@ export async function postFeedback(
 ): Promise<FeedbackResponse> {
   const res = await authFetch("/feedback", init(signal, req));
   return jsonOrThrow<FeedbackResponse>(res, "反馈提交失败");
+}
+
+// ── /documents 端点（自服务层 §5 模块 C 上传 + §6 模块 D 版本治理）──
+
+export interface UploadOptions {
+  target_groups?: string; // 逗号分隔；空则后端用上传者组（红线3 默认仅本组可见）
+  classification?: number; // 0/1/2，默认 0
+  parent_doc_id?: string; // 显式版本：指定父文档 → 取其 logical_key
+}
+
+/** POST /documents（multipart）。不走 authFetch 的 JSON 默认头——手动带 token + multipart。 */
+export async function uploadDocument(
+  file: File,
+  opts: UploadOptions = {},
+): Promise<UploadResponse> {
+  const fd = new FormData();
+  fd.append("file", file);
+  if (opts.target_groups) fd.append("target_groups", opts.target_groups);
+  if (opts.classification !== undefined)
+    fd.append("classification", String(opts.classification));
+  if (opts.parent_doc_id) fd.append("parent_doc_id", opts.parent_doc_id);
+  // FormData 不能预设 Content-Type（浏览器自动加 boundary），故手动构 headers
+  const headers: Record<string, string> = {};
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(`${BASE_URL}/documents`, { method: "POST", headers, body: fd });
+  if (res.status === 401) {
+    handleUnauthorized();
+    throw new ApiError("未认证或登录已过期", 401);
+  }
+  return jsonOrThrow<UploadResponse>(res, "上传失败");
+}
+
+export interface ListDocumentsParams {
+  mine?: boolean;
+  group?: string;
+  status_filter?: string;
+  /** 含版本候选文档（is_current=false，仅 owner 自己的）。审视前端 review B1。 */
+  include_candidates?: boolean;
+  limit?: number;
+}
+
+/** GET /documents。列文档（owner 或组交集权限过滤）。 */
+export async function listDocuments(
+  params: ListDocumentsParams = {},
+): Promise<DocumentOut[]> {
+  const qs = new URLSearchParams();
+  if (params.mine) qs.set("mine", "true");
+  if (params.group) qs.set("group", params.group);
+  if (params.status_filter) qs.set("status_filter", params.status_filter);
+  if (params.include_candidates) qs.set("include_candidates", "true");
+  if (params.limit) qs.set("limit", String(params.limit));
+  const q = qs.toString();
+  const res = await authFetch(`/documents${q ? `?${q}` : ""}`);
+  return jsonOrThrow<DocumentOut[]>(res, "获取文档列表失败");
+}
+
+/** GET /documents/{id}。文档详情。 */
+export async function getDocument(doc_id: string): Promise<DocumentOut> {
+  const res = await authFetch(`/documents/${encodeURIComponent(doc_id)}`);
+  return jsonOrThrow<DocumentOut>(res, "获取文档详情失败");
+}
+
+/** GET /documents/{id}/status。入库进度（doc.status + 内存 job registry）。 */
+export async function getDocumentStatus(
+  doc_id: string,
+): Promise<DocumentStatusResponse> {
+  const res = await authFetch(`/documents/${encodeURIComponent(doc_id)}/status`);
+  return jsonOrThrow<DocumentStatusResponse>(res, "获取入库进度失败");
+}
+
+/** GET /documents/{id}/versions。版本历史（同 logical_key 所有版本）。 */
+export async function listDocumentVersions(
+  doc_id: string,
+): Promise<DocumentOut[]> {
+  const res = await authFetch(`/documents/${encodeURIComponent(doc_id)}/versions`);
+  return jsonOrThrow<DocumentOut[]>(res, "获取版本历史失败");
+}
+
+/** POST /documents/{id}/retry。重跑入库管线（failed 时）。 */
+export async function retryDocument(doc_id: string): Promise<UploadResponse> {
+  const res = await authFetch(`/documents/${encodeURIComponent(doc_id)}/retry`, {
+    method: "POST",
+  });
+  return jsonOrThrow<UploadResponse>(res, "重试失败");
 }

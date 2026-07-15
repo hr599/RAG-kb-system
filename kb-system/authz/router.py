@@ -14,7 +14,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from authz.audit import log_audit
@@ -526,30 +526,52 @@ async def list_documents(
     mine: bool = False,
     group: str | None = None,
     status_filter: str | None = None,
+    include_candidates: bool = False,
     limit: int = 100,
 ) -> list[DocumentOut]:
     """列文档。mine=true 过滤 owner_id=当前用户；group 过滤 acl_groups 含某组。
 
     权限：仅列当前用户可见的（owner 或 acl_groups 与 user.groups 交集非空）。
+    include_candidates=True（审视前端 review B1）：额外列出 owner 是当前用户的
+    版本候选文档（is_current=false，先索引后切 §6.5.5）。让上传者能看到候选版的
+    入库进度（否则新版本上传后在 finalize 前不可见，用户以为文件丢了）。
+    候选文档只对 owner 自己可见（非 owner 看不到他人未切指针的候选）。
     """
-    stmt = select(Document).where(Document.is_current.is_(True))
-    if mine:
-        stmt = stmt.where(Document.owner_id == user.user_id)
-    elif group:
-        # acl_groups 是 ARRAY，用 contains 过滤（PG 方言）
-        stmt = stmt.where(Document.acl_groups.any(group))
-    else:
-        # 默认：owner 是我，或 acl_groups 与我的组有交集
-        my_groups = set(user.groups)
-        if my_groups:
-            from sqlalchemy import or_
+    if include_candidates:
+        # 候选版：owner 是我 + is_current=false（仅自己可见，非 owner 不可见）
+        # 与当前版合并：当前版走原有权限过滤，候选版只列自己的
+        from sqlalchemy import or_
 
-            conds = [Document.owner_id == user.user_id]
-            for g in my_groups:
-                conds.append(Document.acl_groups.any(g))
-            stmt = stmt.where(or_(*conds))
-        else:
+        my_groups = set(user.groups)
+        cur_conds = [Document.owner_id == user.user_id]
+        for g in my_groups:
+            cur_conds.append(Document.acl_groups.any(g))
+        stmt = select(Document).where(
+            or_(
+                # 当前版：原有权限（owner 或组交集）
+                and_(Document.is_current.is_(True), or_(*cur_conds)),
+                # 候选版：仅 owner 自己（is_current=false，尚未切指针）
+                and_(Document.is_current.is_(False), Document.owner_id == user.user_id),
+            )
+        )
+    else:
+        stmt = select(Document).where(Document.is_current.is_(True))
+        if mine:
             stmt = stmt.where(Document.owner_id == user.user_id)
+        elif group:
+            stmt = stmt.where(Document.acl_groups.any(group))
+        else:
+            # 默认：owner 是我，或 acl_groups 与我的组有交集
+            my_groups = set(user.groups)
+            if my_groups:
+                from sqlalchemy import or_
+
+                conds = [Document.owner_id == user.user_id]
+                for g in my_groups:
+                    conds.append(Document.acl_groups.any(g))
+                stmt = stmt.where(or_(*conds))
+            else:
+                stmt = stmt.where(Document.owner_id == user.user_id)
     if status_filter:
         stmt = stmt.where(Document.status == status_filter)
     stmt = stmt.order_by(Document.created_at.desc()).limit(min(limit, 500))

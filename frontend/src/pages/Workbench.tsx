@@ -2,15 +2,18 @@ import { Archive } from "lucide-react";
 import { useCallback, useState } from "react";
 import { AdminPanel } from "@/components/AdminPanel";
 import { ChatComposer } from "@/components/ChatComposer";
+import { DocumentList } from "@/components/DocumentList";
 import { DossierAnswer } from "@/components/DossierAnswer";
 import { EvidenceDrawer } from "@/components/EvidenceDrawer";
 import { HealthDot } from "@/components/HealthDot";
 import { RetrievalInspector } from "@/components/RetrievalInspector";
+import { UploadPanel } from "@/components/UploadPanel";
 import { UserMenu } from "@/components/RoleSwitcher";
 import { VerdictStamp } from "@/components/VerdictStamp";
 import { useAuth } from "@/hooks/useAuth";
 import { useChat } from "@/hooks/useChat";
 import { clearHistory, loadHistory, saveHistory } from "@/hooks/useChatHistory";
+import { useDocuments } from "@/hooks/useDocuments";
 import { useRetrieve } from "@/hooks/useRetrieve";
 
 // hero 规模数（本轮硬编码示意值；/health 尚未返回 chunk 数（main.py:108 TODO M3/M4），
@@ -24,7 +27,7 @@ const CORPORA: { name: string; count: string }[] = [
 ];
 const SUGGESTIONS = ["晶科能源2024组件出货", "BERT", "切到研发查财务（看隔离）"];
 
-type Mode = "chat" | "retrieve" | "admin";
+type Mode = "chat" | "retrieve" | "documents" | "admin";
 
 export function Workbench() {
   const { user } = useAuth();
@@ -35,13 +38,29 @@ export function Workbench() {
       <TopBar />
       {/* key={userId}：切账号时整体重挂，useChat/useRetrieve 重置 + 重载该用户持久化历史（§7）。
           避免用 effect 重置 state（易竞态）；React unmount 天然清干净 activeRef/abort。 */}
-      <WorkbenchBody key={userId} userId={userId} isAdmin={user?.is_admin ?? false} />
+      <WorkbenchBody
+        key={userId}
+        userId={userId}
+        isAdmin={user?.is_admin ?? false}
+        canUpload={user?.can_upload ?? false}
+        userGroups={user?.groups ?? []}
+      />
     </div>
   );
 }
 
-/** 切账号会整体重挂的内部体：承载 chat/retrieve 两个 hook + 三栏布局 + 证据抽屉。 */
-function WorkbenchBody({ userId, isAdmin }: { userId: string; isAdmin: boolean }) {
+/** 切账号会整体重挂的内部体：承载 chat/retrieve/documents hooks + 三栏布局 + 证据抽屉。 */
+function WorkbenchBody({
+  userId,
+  isAdmin,
+  canUpload,
+  userGroups,
+}: {
+  userId: string;
+  isAdmin: boolean;
+  canUpload: boolean;
+  userGroups: string[];
+}) {
   // 惰性初始化历史：只在挂载时读一次 localStorage，避免流式逐 token 重渲时反复 getItem+JSON.parse（审视 important#2）。
   const [persisted] = useState(() => (userId ? loadHistory(userId) : []));
   const { state, activeRef, ask, selectRef, reset, isStreaming } = useChat({
@@ -50,6 +69,9 @@ function WorkbenchBody({ userId, isAdmin }: { userId: string; isAdmin: boolean }
   });
   const retrieve = useRetrieve();
   const [mode, setMode] = useState<Mode>("chat");
+  // 审视前端 review I1：useDocuments 按需激活（仅文档模式），避免 chat/retrieve/admin
+  // 模式下也调 listDocuments + 轮询。
+  const documents = useDocuments(mode === "documents");
   const [highlightId, setHighlightId] = useState<string | null>(null);
 
   // activeRef 带 turnId，按所属轮取 chunks/answer（避免多轮错位——审视 important#1）
@@ -93,11 +115,17 @@ function WorkbenchBody({ userId, isAdmin }: { userId: string; isAdmin: boolean }
       <div className="grid flex-1 grid-cols-[200px_1fr] overflow-hidden">
         {/* 左窄栏：模式切换 + 历史 */}
         <aside className="border-r border-hairline bg-surface px-3 py-4">
-          <ModeSwitcher mode={mode} onChange={setMode} isAdmin={isAdmin} />
+          <ModeSwitcher mode={mode} onChange={setMode} isAdmin={isAdmin} canUpload={canUpload} />
           <div className="my-3 border-t border-hairline" />
           <div className="mb-2 flex items-center justify-between">
             <p className="font-mono text-xs uppercase tracking-wide text-ink-muted">
-              {mode === "chat" ? "历史" : mode === "retrieve" ? "检索台" : "管理台"}
+              {mode === "chat"
+                ? "历史"
+                : mode === "retrieve"
+                  ? "检索台"
+                  : mode === "documents"
+                    ? "文档"
+                    : "管理台"}
             </p>
             {mode === "chat" && state.turns.length > 0 && (
               <button
@@ -129,7 +157,11 @@ function WorkbenchBody({ userId, isAdmin }: { userId: string; isAdmin: boolean }
             )
           ) : (
             <p className="text-xs text-ink-muted">
-              只检索不生成。切研发身份查财务，看「越权剔除」清零候选。
+              {mode === "retrieve"
+                ? "只检索不生成。切研发身份查财务，看「越权剔除」清零候选。"
+                : mode === "documents"
+                  ? "上传公开/合成 PDF。默认仅本组可检索（红线3）。入库后走同一 /chat 检索链路。"
+                  : "用户/组管理（仅管理员）。"}
             </p>
           )}
         </aside>
@@ -165,11 +197,26 @@ function WorkbenchBody({ userId, isAdmin }: { userId: string; isAdmin: boolean }
               )
             ) : mode === "retrieve" ? (
               <RetrievalInspector state={retrieve.state} />
+            ) : mode === "documents" ? (
+              <div className="mx-auto max-w-4xl space-y-6">
+                <UploadPanel
+                  api={documents}
+                  userGroups={userGroups}
+                  docs={documents.docs.map((d) => ({
+                    doc_id: d.doc_id,
+                    filename: d.filename,
+                    version: d.version,
+                  }))}
+                  canUpload={canUpload}
+                />
+                <DocumentList api={documents} />
+              </div>
             ) : (
               <AdminPanel />
             )}
           </div>
-          {mode !== "admin" && (
+          {/* documents/admin 模式不显示对话输入框 */}
+          {mode !== "admin" && mode !== "documents" && (
             <div className="border-t border-hairline bg-surface px-6 py-3">
               <div className="mx-auto max-w-3xl">
                 <ChatComposer
@@ -204,19 +251,24 @@ function WorkbenchBody({ userId, isAdmin }: { userId: string; isAdmin: boolean }
   );
 }
 
-/** 模式切换器（frontend-design §2.2 左栏）：问答 / 检索台 / 管理台（is_admin）。 */
+/** 模式切换器（frontend-design §2.2 左栏）：问答 / 检索台 / 文档（can_upload）/ 管理台（is_admin）。 */
 function ModeSwitcher({
   mode,
   onChange,
   isAdmin,
+  canUpload,
 }: {
   mode: Mode;
   onChange: (m: Mode) => void;
   isAdmin: boolean;
+  canUpload: boolean;
 }) {
   const options: { key: Mode; label: string; hint: string }[] = [
     { key: "chat", label: "问答", hint: "检索 → 生成 → 编号引用溯源" },
     { key: "retrieve", label: "检索台", hint: "只检索，看越权剔除指标" },
+    ...(canUpload
+      ? [{ key: "documents" as const, label: "文档", hint: "上传/入库到组（仅可上传者）" }]
+      : []),
     ...(isAdmin
       ? [{ key: "admin" as const, label: "管理台", hint: "用户/组管理（仅管理员）" }]
       : []),

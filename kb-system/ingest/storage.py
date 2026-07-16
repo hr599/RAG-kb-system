@@ -37,6 +37,10 @@ class RawStorage(Protocol):
         """对象是否已存在。"""
         ...
 
+    def delete_raw(self, key: str) -> None:
+        """删除单个原始层对象（硬删除用）。不存在视为成功（幂等）。"""
+        ...
+
 
 class InMemoryRawStorage:
     """内存实现，供单测使用。线程不安全，仅供测试。"""
@@ -52,6 +56,19 @@ class InMemoryRawStorage:
 
     def exists(self, key: str) -> bool:
         return key in self._objects
+
+    def delete_raw(self, key: str) -> None:
+        self._objects.pop(key, None)
+
+    def delete_raw_by_sha(self, source: str, sha256: str) -> int:
+        """按 source+sha256 前缀删（与 MinioRawStorage 对称，让单测能覆盖 raw 删除）。
+        key 格式 raw/{source}/{sha256[:2]}/{sha256}.{ext}。返回删除数。
+        """
+        prefix = f"raw/{source}/{sha256[:2]}/{sha256}."
+        keys = [k for k in self._objects if k.startswith(prefix)]
+        for k in keys:
+            self._objects.pop(k, None)
+        return len(keys)
 
 
 class MinioRawStorage:
@@ -102,6 +119,26 @@ class MinioRawStorage:
             return True
         except Exception:  # noqa: BLE001
             return False
+
+    def delete_raw(self, key: str) -> None:
+        """删除原始层对象（硬删除用）。不存在视为成功（minio remove_object 对不存在对象不报错）。"""
+        self._ensure_init()
+        assert self._client is not None
+        self._client.remove_object(self._bucket, key)
+
+    def delete_raw_by_sha(self, source: str, sha256: str) -> int:
+        """按 source+sha256 删 raw 对象（硬删除用）。ext 不持久化在 PG，故按前缀
+        raw/{source}/{sha256[:2]}/{sha256}.* 列出删除（sha256 UNIQUE 保证至多一个）。
+        返回删除的对象数。不存在返回 0。
+        """
+        self._ensure_init()
+        assert self._client is not None
+        prefix = f"raw/{source}/{sha256[:2]}/{sha256}."
+        n = 0
+        for obj in self._client.list_objects(self._bucket, prefix=prefix, recursive=True):
+            self._client.remove_object(self._bucket, obj.object_name)
+            n += 1
+        return n
 
 
 __all__ = ["InMemoryRawStorage", "MinioRawStorage", "RawStorage", "raw_object_key"]

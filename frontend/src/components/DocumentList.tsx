@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
+import { ArchiveRestore, ChevronDown, ChevronRight, RefreshCw, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ApiError, listDocumentVersions } from "@/lib/api";
@@ -9,15 +9,20 @@ import type { useDocuments } from "@/hooks/useDocuments";
 /**
  * 文档列表（自服务层 §7.5）。印章式入库进度（ingested→indexed）。
  *
- * 审视前端 review：
- * - B1：列表含版本候选文档（is_current=false，后端 include_candidates），用"候选版"Badge 标记，
- *   让上传者能看到新版本的入库进度（否则不可见）。版本血缘细节通过展开 /versions 看。
- * - I3/I4：retry 行内反馈（retrying 状态 + 失败显示 409 等具体错误）。
- * - I5：status 直接展示 doc.status 映射（粗粒度但准确）；细粒度 job 阶段待后续接 getDocumentStatus。
+ * 文档生命周期操作（删除/弃用功能）：
+ * - 正常文档：显示"下架"按钮（owner+admin，软删除）
+ * - 已下架（archived_at 非空）：灰色行 + "已下架" Badge + "恢复"按钮 + （admin）"彻底删除"按钮
+ * - 版本候选（is_current=false + archived_at=null）：显示"候选版" Badge（索引中）
+ * - failed：显示"重试"按钮
+ *
+ * 权限：软删/恢复 = owner+admin；硬删除 = 仅 admin（后端 gate）。
  */
 
 interface Props {
   api: ReturnType<typeof useDocuments>;
+  isAdmin: boolean;
+  /** 当前用户 user_id（审视 I2：判断文档 owner，非 owner 非 admin 隐藏下架/恢复按钮）。 */
+  currentUserId: string;
 }
 
 /** status → 中文标签 + 语义色（印章式）。 */
@@ -38,12 +43,12 @@ function statusLabel(s: DocStatus): { label: string; variant: "neutral" | "verif
   }
 }
 
-export function DocumentList({ api }: Props) {
+export function DocumentList({ api, isAdmin, currentUserId }: Props) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [versions, setVersions] = useState<DocumentOut[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(false);
-  // 行级 retry 状态（I3/I4）：doc_id → "retrying" | errorMsg
-  const [retryState, setRetryState] = useState<Record<string, string>>({});
+  // 行级操作状态：doc_id → 状态字符串（"xxxing" 表示进行中，其它为错误文案）
+  const [opState, setOpState] = useState<Record<string, string>>({});
 
   const toggleVersions = async (d: DocumentOut) => {
     if (expandedKey === d.doc_id) {
@@ -62,22 +67,26 @@ export function DocumentList({ api }: Props) {
     }
   };
 
-  const onRetry = async (doc_id: string) => {
-    setRetryState((s) => ({ ...s, [doc_id]: "retrying" }));
+  /** 通用行内操作执行器：设进行中态 → 调 api → 失败显示具体错误（409/403 等）。 */
+  const runOp = async (
+    doc_id: string,
+    busyKey: string,
+    fn: (id: string) => Promise<void>,
+    errHints?: Record<number, string>,
+  ) => {
+    setOpState((s) => ({ ...s, [doc_id]: busyKey }));
     try {
-      await api.retry(doc_id);
-      setRetryState((s) => {
+      await fn(doc_id);
+      setOpState((s) => {
         const next = { ...s };
         delete next[doc_id];
         return next;
       });
     } catch (err) {
-      // I4：解析 status 给具体提示（409 版本冲突 / 403 无权限 等）
       const status = err instanceof ApiError ? err.status : undefined;
-      let msg = (err as Error).message || "重试失败";
-      if (status === 409) msg = "此候选版无法成为当前版（已有更高版本在位）";
-      else if (status === 403) msg = "无上传权限";
-      setRetryState((s) => ({ ...s, [doc_id]: msg }));
+      let msg = (err as Error).message || "操作失败";
+      if (status && errHints?.[status]) msg = errHints[status];
+      setOpState((s) => ({ ...s, [doc_id]: msg }));
     }
   };
 
@@ -108,7 +117,16 @@ export function DocumentList({ api }: Props) {
         {api.docs.map((d) => {
           const st = statusLabel(d.status);
           const expanded = expandedKey === d.doc_id;
-          const rs = retryState[d.doc_id];
+          const os = opState[d.doc_id];
+          const isArchived = d.archived_at != null;
+          // 审视 I1：区分三种 is_current=false 的文档：
+          //   候选版：未完成索引（status≠indexed），先索引后切指针中
+          //   已 finalize 旧版：已 indexed，被新版本顶替（archived_at=null）
+          //   已下架：archived_at 非空（软删除）
+          const isCandidate = !d.is_current && !isArchived && d.status !== "indexed";
+          const isStaleVersion = !d.is_current && !isArchived && d.status === "indexed";
+          // 审视 I2：owner 自己或 admin 才显示下架/恢复按钮
+          const canManage = d.owner_id === currentUserId || isAdmin;
           return (
             <div key={d.doc_id} className="px-4 py-3">
               <div className="flex items-center gap-3">
@@ -124,7 +142,8 @@ export function DocumentList({ api }: Props) {
                   )}
                 </button>
 
-                <div className="min-w-0 flex-1">
+                {/* 审视 I3：opacity-60 只作用信息区（已下架灰显），不淡操作按钮 */}
+                <div className={"min-w-0 flex-1 " + (isArchived ? "opacity-60" : "")}>
                   <p className="truncate text-sm text-ink">
                     {d.filename ?? d.doc_id}
                   </p>
@@ -143,31 +162,92 @@ export function DocumentList({ api }: Props) {
                         {(d.size_bytes / 1024).toFixed(1)}KB
                       </span>
                     )}
+                    {/* 状态标记（审视 I1）：候选版(索引中) / 已 finalize 旧版 / 已下架 */}
+                    {isCandidate && <Badge variant="amber">候选版·索引中</Badge>}
+                    {isStaleVersion && <Badge variant="neutral">旧版（已被顶替）</Badge>}
+                    {isArchived && <Badge variant="seal">已下架</Badge>}
                   </div>
                 </div>
 
-                {/* 版本候选标记（B1）：is_current=false = 先索引后切指针的新版本候选。
-                    入库完成后 finalize 切指针 → 变 true。此处让上传者看到候选进度。 */}
-                {!d.is_current && (
-                  <Badge variant="amber">候选版·索引中</Badge>
-                )}
-
-                {/* failed → 重试（I3/I4 行内反馈） */}
-                {d.status === "failed" && (
-                  <div className="flex flex-col items-end gap-1">
+                {/* 操作区（按文档状态分支）*/}
+                <div className="flex flex-col items-end gap-1">
+                  {isArchived && canManage ? (
+                    /* 已下架：恢复（owner+admin）+ 彻底删除（仅 admin） */
+                    <div className="flex gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          void runOp(d.doc_id, "restoring", api.restore, {
+                            403: "仅文档 owner 或管理员可恢复",
+                            409: "文档已是当前版",
+                          })
+                        }
+                        disabled={os === "restoring"}
+                      >
+                        <ArchiveRestore className="h-3.5 w-3.5" />
+                        {os === "restoring" ? "恢复中…" : "恢复"}
+                      </Button>
+                      {isAdmin && (
+                        <Button
+                          variant="seal"
+                          size="sm"
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                "⚠ 彻底删除不可恢复！将永久删除文档及所有向量/文件。\n\n确定要彻底删除该文档吗？",
+                              )
+                            ) {
+                              void runOp(d.doc_id, "hardDeleting", api.hardDelete, {
+                                403: "需要管理员权限",
+                              });
+                            }
+                          }}
+                          disabled={os === "hardDeleting"}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {os === "hardDeleting" ? "删除中…" : "彻底删除"}
+                        </Button>
+                      )}
+                    </div>
+                  ) : d.status === "failed" ? (
+                    /* failed：重试（can_upload gate 在后端） */
                     <Button
                       variant="outline"
                       size="sm"
-                      onClick={() => void onRetry(d.doc_id)}
-                      disabled={rs === "retrying"}
+                      onClick={() =>
+                        void runOp(d.doc_id, "retrying", api.retry, {
+                          403: "无上传权限",
+                          409: "此候选版无法成为当前版（已有更高版本在位）",
+                        })
+                      }
+                      disabled={os === "retrying"}
                     >
-                      {rs === "retrying" ? "重试中…" : "重试"}
+                      {os === "retrying" ? "重试中…" : "重试"}
                     </Button>
-                    {rs && rs !== "retrying" && (
-                      <span className="font-mono text-xs text-seal">{rs}</span>
-                    )}
-                  </div>
-                )}
+                  ) : d.is_current && !isCandidate && canManage ? (
+                    /* 正常当前文档：下架（软删除，owner+admin） */
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        if (window.confirm("下架后该文档从检索消失（可恢复）。确定下架？")) {
+                          void runOp(d.doc_id, "archiving", api.softDelete, {
+                            403: "仅文档 owner 或管理员可下架",
+                          });
+                        }
+                      }}
+                      disabled={os === "archiving"}
+                    >
+                      <ArchiveRestore className="h-3.5 w-3.5" />
+                      {os === "archiving" ? "下架中…" : "下架"}
+                    </Button>
+                  ) : null}
+                  {/* 行内错误反馈 */}
+                  {os && !os.endsWith("ing") && (
+                    <span className="font-mono text-xs text-seal">{os}</span>
+                  )}
+                </div>
               </div>
 
               {/* 展开版本历史 */}
@@ -189,6 +269,8 @@ export function DocumentList({ api }: Props) {
                             <Badge variant={vst.variant}>{vst.label}</Badge>
                             {v.is_current ? (
                               <Badge variant="verify">当前版</Badge>
+                            ) : v.archived_at ? (
+                              <span className="font-mono text-xs text-seal">已下架</span>
                             ) : (
                               <span className="font-mono text-xs text-ink-muted">
                                 {v.status === "indexed" ? "旧版（已下架向量）" : "候选版"}

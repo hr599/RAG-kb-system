@@ -527,6 +527,7 @@ async def list_documents(
     group: str | None = None,
     status_filter: str | None = None,
     include_candidates: bool = False,
+    include_archived: bool = False,
     limit: int = 100,
 ) -> list[DocumentOut]:
     """列文档。mine=true 过滤 owner_id=当前用户；group 过滤 acl_groups 含某组。
@@ -535,25 +536,42 @@ async def list_documents(
     include_candidates=True（审视前端 review B1）：额外列出 owner 是当前用户的
     版本候选文档（is_current=false，先索引后切 §6.5.5）。让上传者能看到候选版的
     入库进度（否则新版本上传后在 finalize 前不可见，用户以为文件丢了）。
-    候选文档只对 owner 自己可见（非 owner 看不到他人未切指针的候选）。
+    include_archived=True：额外列出 owner 自己已软删除的文档（archived_at 非空），
+    供前端"已下架"区显示 + 恢复/彻底删除。候选文档只对 owner 自己可见。
     """
-    if include_candidates:
-        # 候选版：owner 是我 + is_current=false（仅自己可见，非 owner 不可见）
-        # 与当前版合并：当前版走原有权限过滤，候选版只列自己的
+    if include_candidates or include_archived:
+        # 合并当前版 + 候选版 + 已下架版（后两者仅 owner 自己可见）。
+        # 审视 review B2：候选/已下架必须各自独立 or_ 子句，不能把 archived_at 条件
+        # 追加进同一个 and_（否则双 flag 时 archived_at IS NOT NULL AND IS NULL 恒空）。
         from sqlalchemy import or_
 
         my_groups = set(user.groups)
         cur_conds = [Document.owner_id == user.user_id]
         for g in my_groups:
             cur_conds.append(Document.acl_groups.any(g))
-        stmt = select(Document).where(
-            or_(
-                # 当前版：原有权限（owner 或组交集）
-                and_(Document.is_current.is_(True), or_(*cur_conds)),
-                # 候选版：仅 owner 自己（is_current=false，尚未切指针）
-                and_(Document.is_current.is_(False), Document.owner_id == user.user_id),
+        branches = [
+            # 当前版：原有权限（owner 或组交集）
+            and_(Document.is_current.is_(True), or_(*cur_conds)),
+        ]
+        # 候选版：仅 owner 自己，is_current=false + archived_at=NULL
+        if include_candidates:
+            branches.append(
+                and_(
+                    Document.is_current.is_(False),
+                    Document.owner_id == user.user_id,
+                    Document.archived_at.is_(None),
+                )
             )
-        )
+        # 已下架：仅 owner 自己，is_current=false + archived_at 非空
+        if include_archived:
+            branches.append(
+                and_(
+                    Document.is_current.is_(False),
+                    Document.owner_id == user.user_id,
+                    Document.archived_at.is_not(None),
+                )
+            )
+        stmt = select(Document).where(or_(*branches))
     else:
         stmt = select(Document).where(Document.is_current.is_(True))
         if mine:
@@ -680,6 +698,100 @@ async def retry_document(
     )
     log_audit(_audit_sm(), user_id=user.user_id, action="admin_op", query_text=f"[retry doc={doc_id}]")
     return UploadResponse(doc_id=str(d.doc_id), job_id=job_id, status="queued")
+
+
+# ── /documents 删除/恢复（软删除 owner+admin；硬删除仅 admin）──
+
+
+def _is_admin(user: User) -> bool:
+    """查 UserAccount.is_admin（current_user 返回的 User dataclass 不带 is_admin）。"""
+    s = _session_for_user_check()
+    try:
+        row = s.scalar(select(UserAccount).where(UserAccount.user_id == user.user_id))
+        return row is not None and row.is_admin
+    finally:
+        s.close()
+
+
+def _check_doc_owner_or_admin(user: User, d, sess: Session) -> None:  # type: ignore[no-untyped-def]
+    """软删除/恢复权限：owner 自己 或 admin。非 owner 非 admin → 403。"""
+    if d.owner_id != user.user_id and not _is_admin(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="仅文档 owner 或管理员可操作")
+
+
+@router.post("/documents/{doc_id}/soft-delete")
+async def soft_delete_document(
+    doc_id: str, user: CurrentUser, sess: SessionDep
+) -> dict:
+    """软删除/下架文档（owner+admin）。is_current=False + archived_at，可恢复。
+
+    检索立即消失（L3 is_current 防线）。向量/PG行/MinIO 全保留。
+    """
+    d = sess.get(Document, doc_id)
+    if d is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    _check_doc_owner_or_admin(user, d, sess)
+    from ingest.delete_doc import soft_delete_doc
+
+    ok = soft_delete_doc(session=sess, doc_id=d.doc_id, actor=user.user_id)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="文档已下架或非当前版")
+    log_audit(_audit_sm(), user_id=user.user_id, action="admin_op", query_text=f"[soft_delete doc={doc_id}]")
+    return {"ok": True, "doc_id": str(d.doc_id)}
+
+
+@router.post("/documents/{doc_id}/restore")
+async def restore_document(
+    doc_id: str, user: CurrentUser, sess: SessionDep
+) -> dict:
+    """恢复软删除的文档（owner+admin）。is_current 翻回 True + 清 archived_at。
+
+    向量一直在，立即重新可检索，无需重索引。
+    """
+    d = sess.get(Document, doc_id)
+    if d is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    _check_doc_owner_or_admin(user, d, sess)
+    from ingest.delete_doc import restore_doc
+
+    ok = restore_doc(session=sess, doc_id=d.doc_id, actor=user.user_id)
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="文档已是当前版，无需恢复")
+    log_audit(_audit_sm(), user_id=user.user_id, action="admin_op", query_text=f"[restore doc={doc_id}]")
+    return {"ok": True, "doc_id": str(d.doc_id)}
+
+
+@router.delete("/documents/{doc_id}")
+async def hard_delete_document(
+    doc_id: str, admin: AdminUser, sess: SessionDep
+) -> dict:
+    """硬删除/彻底清除文档（⚠ 仅 admin）。PG行 + Milvus/ES向量 + MinIO对象全清，不可恢复。
+
+    红线3：高危操作，仅 is_admin。顺序先下架向量（查询期立即不可见）→ 删 MinIO → 删 PG。
+    """
+    d = sess.get(Document, doc_id)
+    if d is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    from ingest.config import get_settings
+    from ingest.delete_doc import hard_delete_doc
+    from ingest.storage import MinioRawStorage
+    from retrieval.main import _components
+
+    _components.ensure()
+    raw_storage = MinioRawStorage(get_settings())
+    ok = hard_delete_doc(
+        session=sess,
+        doc_id=d.doc_id,
+        raw_storage=raw_storage,
+        parsed_storage=_components.storage,
+        vector_store=_components.vector_store,
+        fulltext_store=_components.fulltext_store,
+        actor=admin.user_id,
+    )
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="文档不存在")
+    log_audit(_audit_sm(), user_id=admin.user_id, action="admin_op", query_text=f"[hard_delete doc={doc_id}]")
+    return {"ok": True, "doc_id": doc_id}
 
 
 __all__ = ["router"]

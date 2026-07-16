@@ -206,6 +206,8 @@ export interface DocumentOut {
   size_bytes: number | null;
   mime: string | null;
   created_at: string | null;
+  /** 软删除时间戳（非 null = 已下架，可恢复）。migration 0009。 */
+  archived_at: string | null;
 }
 
 /** 版本治理信息（reingest_doc new_version 时返回）。 */

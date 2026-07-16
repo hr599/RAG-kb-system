@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  hardDeleteDocument,
   listDocuments,
+  restoreDocument,
   retryDocument,
+  softDeleteDocument,
   uploadDocument,
   type UploadOptions,
 } from "@/lib/api";
@@ -36,6 +39,9 @@ export interface UseDocumentsApi {
   error: string | null;
   upload: (file: File, opts: UploadOptions) => Promise<UploadResponse>;
   retry: (doc_id: string) => Promise<void>;
+  softDelete: (doc_id: string) => Promise<void>;
+  restore: (doc_id: string) => Promise<void>;
+  hardDelete: (doc_id: string) => Promise<void>;
   refresh: () => Promise<void>;
 }
 
@@ -55,8 +61,8 @@ export function useDocuments(enabled: boolean): UseDocumentsApi {
     if (!silent) setLoading(true);
     setError(null);
     try {
-      // include_candidates=true：让版本候选文档（is_current=false）也能被 owner 看到（B1）
-      const list = await listDocuments({ include_candidates: true });
+      // include_candidates + include_archived：版本候选 + 已下架文档都能被 owner 看到
+      const list = await listDocuments({ include_candidates: true, include_archived: true });
       setDocs(list);
       setInFlight(list.some(isInFlight)); // 作 state，触发轮询 effect 重跑
     } catch (err) {
@@ -99,6 +105,45 @@ export function useDocuments(enabled: boolean): UseDocumentsApi {
     [refresh],
   );
 
+  const softDelete = useCallback(
+    async (doc_id: string) => {
+      setError(null);
+      try {
+        await softDeleteDocument(doc_id);
+        await refresh(true);
+      } catch (err) {
+        throw err;
+      }
+    },
+    [refresh],
+  );
+
+  const restore = useCallback(
+    async (doc_id: string) => {
+      setError(null);
+      try {
+        await restoreDocument(doc_id);
+        await refresh(true);
+      } catch (err) {
+        throw err;
+      }
+    },
+    [refresh],
+  );
+
+  const hardDelete = useCallback(
+    async (doc_id: string) => {
+      setError(null);
+      try {
+        await hardDeleteDocument(doc_id);
+        await refresh(true);
+      } catch (err) {
+        throw err;
+      }
+    },
+    [refresh],
+  );
+
   // 挂载 + enabled 变化时加载一次
   useEffect(() => {
     if (!enabled) return;
@@ -127,5 +172,5 @@ export function useDocuments(enabled: boolean): UseDocumentsApi {
     };
   }, [enabled, inFlight, refresh]);
 
-  return { docs, loading, uploading, error, upload, retry, refresh };
+  return { docs, loading, uploading, error, upload, retry, softDelete, restore, hardDelete, refresh };
 }

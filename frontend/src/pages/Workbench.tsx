@@ -209,7 +209,7 @@ function WorkbenchBody({
                   }))}
                   canUpload={canUpload}
                 />
-                <DocumentList api={documents} />
+                <DocumentList api={documents} isAdmin={isAdmin} currentUserId={userId} />
               </div>
             ) : (
               <AdminPanel />

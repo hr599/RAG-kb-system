@@ -76,6 +76,12 @@ class ParsedStorage(Protocol):
         """从 raw 桶读取原始文档字节(解析输入)。不存在返回 None。"""
         ...
 
+    # ── 删除(硬删除用)─────────────────────────────────────────
+    def delete_doc(self, doc_id: UUID) -> None:
+        """删除 parsed/{doc_id}/ 下全部对象(content.md/blocks.json/chunks.jsonl/assets/*)。
+        硬删除用。不存在视为成功(幂等)。"""
+        ...
+
 
 class InMemoryParsedStorage:
     """内存实现,供单测使用。同时 mock 了 raw + parsed 两桶。"""
@@ -121,6 +127,14 @@ class InMemoryParsedStorage:
 
     def read_chunks(self, doc_id: UUID) -> list[dict]:
         return self._chunks.get(doc_id, [])
+
+    # 删除（硬删除用）
+    def delete_doc(self, doc_id: UUID) -> None:
+        self._content.pop(doc_id, None)
+        self._blocks.pop(doc_id, None)
+        self._assets.pop(doc_id, None)
+        self._chunks.pop(doc_id, None)
+        self._raw.pop(doc_id, None)
 
 
 class MinioParsedStorage:
@@ -229,6 +243,16 @@ class MinioParsedStorage:
     def read_raw_by_key(self, key: str) -> bytes | None:
         """按 raw_object_key 读原始字节(parse_one 查 PG 后调用)。"""
         return self._get(self._bucket_raw, key)
+
+    # ── 删除(硬删除用)─────────────────────────────────────────
+    def delete_doc(self, doc_id: UUID) -> None:
+        """删除 parsed/{doc_id}/ 下全部对象。list_objects 列前缀 + 逐个 remove_object。
+        不存在视为成功(空 list 不报错)。硬删除用。"""
+        self._ensure_init()
+        assert self._client is not None
+        prefix = f"parsed/{doc_id}/"
+        for obj in self._client.list_objects(self._bucket_parsed, prefix=prefix, recursive=True):
+            self._client.remove_object(self._bucket_parsed, obj.object_name)
 
 
 __all__ = ["InMemoryParsedStorage", "MinioParsedStorage", "ParsedStorage", "parsed_object_key"]

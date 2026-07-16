@@ -258,6 +258,8 @@ export interface ListDocumentsParams {
   status_filter?: string;
   /** 含版本候选文档（is_current=false，仅 owner 自己的）。审视前端 review B1。 */
   include_candidates?: boolean;
+  /** 含已软删除文档（archived_at 非空，仅 owner 自己的）。供"已下架"区显示 + 恢复。 */
+  include_archived?: boolean;
   limit?: number;
 }
 
@@ -270,6 +272,7 @@ export async function listDocuments(
   if (params.group) qs.set("group", params.group);
   if (params.status_filter) qs.set("status_filter", params.status_filter);
   if (params.include_candidates) qs.set("include_candidates", "true");
+  if (params.include_archived) qs.set("include_archived", "true");
   if (params.limit) qs.set("limit", String(params.limit));
   const q = qs.toString();
   const res = await authFetch(`/documents${q ? `?${q}` : ""}`);
@@ -304,4 +307,34 @@ export async function retryDocument(doc_id: string): Promise<UploadResponse> {
     method: "POST",
   });
   return jsonOrThrow<UploadResponse>(res, "重试失败");
+}
+
+/** POST /documents/{id}/soft-delete。软删除/下架（owner+admin）。可恢复。 */
+export async function softDeleteDocument(
+  doc_id: string,
+): Promise<{ ok: boolean; doc_id: string }> {
+  const res = await authFetch(`/documents/${encodeURIComponent(doc_id)}/soft-delete`, {
+    method: "POST",
+  });
+  return jsonOrThrow<{ ok: boolean; doc_id: string }>(res, "下架失败");
+}
+
+/** POST /documents/{id}/restore。恢复软删除的文档（owner+admin）。 */
+export async function restoreDocument(
+  doc_id: string,
+): Promise<{ ok: boolean; doc_id: string }> {
+  const res = await authFetch(`/documents/${encodeURIComponent(doc_id)}/restore`, {
+    method: "POST",
+  });
+  return jsonOrThrow<{ ok: boolean; doc_id: string }>(res, "恢复失败");
+}
+
+/** DELETE /documents/{id}。硬删除/彻底清除（⚠ 仅 admin）。不可恢复。 */
+export async function hardDeleteDocument(
+  doc_id: string,
+): Promise<{ ok: boolean; doc_id: string }> {
+  const res = await authFetch(`/documents/${encodeURIComponent(doc_id)}`, {
+    method: "DELETE",
+  });
+  return jsonOrThrow<{ ok: boolean; doc_id: string }>(res, "彻底删除失败");
 }

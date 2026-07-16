@@ -104,6 +104,9 @@ class Document(Base):
     # 上传者（自服务层模块 C）：用户上传的文档记录归属人，供"我的文档"列表。
     # 连接器文档 owner 为 NULL（靠 source/acl_groups，无上传者概念）。migration 0008。
     owner_id: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
+    # 软删除时间戳（migration 0009）：非 NULL = 已下架（is_current 也为 false）。
+    # 区分版本候选（is_current=false 但 archived_at=NULL）。软删可恢复（清本字段+翻回 is_current）。
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # 清洗标志位（位标记）：1=去页眉页脚 2=去乱码 4=过滤空块 8=近似去重保留（clean 模块）
     cleaning_flags: Mapped[int] = mapped_column(
         SmallInteger, nullable=False, default=0, server_default="0"

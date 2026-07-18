@@ -366,6 +366,7 @@ class DocumentOut(BaseModel):
     size_bytes: int | None = None
     mime: str | None = None
     created_at: str | None = None
+    archived_at: str | None = None
 
 
 class VersionInfo(BaseModel):
@@ -407,6 +408,7 @@ def _doc_out(d) -> DocumentOut:  # type: ignore[no-untyped-def]
         size_bytes=d.size_bytes,
         mime=d.mime,
         created_at=d.created_at.isoformat() if d.created_at else None,
+        archived_at=d.archived_at.isoformat() if d.archived_at else None,
     )
 
 
@@ -562,14 +564,18 @@ async def list_documents(
                     Document.archived_at.is_(None),
                 )
             )
-        # 已下架：仅 owner 自己，is_current=false + archived_at 非空
+        # 已下架：owner 自己 可见 + admin 看全部（含连接器文档 owner_id=None）。
+        # 审视：连接器文档 owner_id=None，普通用户匹配不上（合理——非自己下架的看不到），
+        # 但 admin 需能管理所有下架文档（恢复/彻底删除错误的连接器文档），故 admin 不限 owner。
         if include_archived:
+            is_admin_user = _is_admin(user)
+            archived_cond = (
+                Document.archived_at.is_not(None)
+                if is_admin_user
+                else and_(Document.archived_at.is_not(None), Document.owner_id == user.user_id)
+            )
             branches.append(
-                and_(
-                    Document.is_current.is_(False),
-                    Document.owner_id == user.user_id,
-                    Document.archived_at.is_not(None),
-                )
+                and_(Document.is_current.is_(False), archived_cond)
             )
         stmt = select(Document).where(or_(*branches))
     else:

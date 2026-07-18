@@ -114,7 +114,20 @@ class ElasticFullTextStore:
         if self._client is None:
             from elasticsearch import Elasticsearch
 
-            self._client = Elasticsearch(self._url, basic_auth=self._auth)
+            # ES 韧性（防"上传一个全部消失"事故）：默认 max_retries=0/retry_on_status=() 一次失败即抛。
+            # 加自动重试，让瞬时 503（search_phase_execution，集群抖动/分片恢复中）/502/504
+            # 自愈，不再因一次抖动就让 index_one 崩溃 → 管线标 failed。
+            # ⚠ 单节点 ES：transport 层 status-code 重试是立即重试（无 sleep 退避，节点级 mark_dead
+            # 被单节点短路）。重试 3 次额外开销仅 ES 返回 503 的耗时（通常百 ms 级），不会卡住。
+            # 注意：查询路径 search/count 也走此 client（也重试）——ES 持续 503 时重试会放大负载，
+            # 但查询失败可降级拒答（/chat），写失败要保管线，故查询重试风险可接受。
+            self._client = Elasticsearch(
+                self._url,
+                basic_auth=self._auth,
+                retry_on_timeout=True,
+                max_retries=3,
+                retry_on_status=[502, 503, 504],
+            )
         return self._client
 
     @staticmethod

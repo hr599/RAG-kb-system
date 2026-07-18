@@ -1,5 +1,5 @@
 import { Archive } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AdminPanel } from "@/components/AdminPanel";
 import { ChatComposer } from "@/components/ChatComposer";
 import { DocumentList } from "@/components/DocumentList";
@@ -34,7 +34,7 @@ export function Workbench() {
   const userId = user?.user_id ?? "";
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex h-full flex-col overflow-hidden">
       <TopBar />
       {/* key={userId}：切账号时整体重挂，useChat/useRetrieve 重置 + 重载该用户持久化历史（§7）。
           避免用 effect 重置 state（易竞态）；React unmount 天然清干净 activeRef/abort。 */}
@@ -74,6 +74,30 @@ function WorkbenchBody({
   const documents = useDocuments(mode === "documents");
   const [highlightId, setHighlightId] = useState<string | null>(null);
 
+  // 智能跟滚：发起新问答滚到底 + 流式边出边滚；用户主动上滚（看历史/引用）时暂停拉回，滚回底部后恢复。
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+  const onScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // 距底部 > 80px 视为用户主动上滚 → 暂停；贴近底部（<80px）→ 恢复跟滚
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  }, []);
+  // 新问答（turns 长度变）/ 首屏载入历史：强制滚到底，看到新问题
+  const turnsLen = state.turns.length;
+  useEffect(() => {
+    scrollToBottom();
+  }, [turnsLen, scrollToBottom]);
+  // 流式生成（最后一轮 answer 增长）：stick 模式下持续滚到底（边出边滚）
+  const lastAnswer = state.turns[state.turns.length - 1]?.answer ?? "";
+  useEffect(() => {
+    if (stickToBottomRef.current) scrollToBottom();
+  }, [lastAnswer, scrollToBottom]);
+
   // activeRef 带 turnId，按所属轮取 chunks/answer（避免多轮错位——审视 important#1）
   const activeTurn =
     activeRef != null ? state.turns.find((t) => t.id === activeRef.turnId) ?? null : null;
@@ -112,9 +136,9 @@ function WorkbenchBody({
 
   return (
     <>
-      <div className="grid flex-1 grid-cols-[200px_1fr] overflow-hidden">
+      <div className="grid min-h-0 flex-1 grid-cols-[200px_1fr] overflow-hidden">
         {/* 左窄栏：模式切换 + 历史 */}
-        <aside className="border-r border-hairline bg-surface px-3 py-4">
+        <aside className="min-h-0 overflow-y-auto border-r border-hairline bg-surface px-3 py-4">
           <ModeSwitcher mode={mode} onChange={setMode} isAdmin={isAdmin} canUpload={canUpload} />
           <div className="my-3 border-t border-hairline" />
           <div className="mb-2 flex items-center justify-between">
@@ -168,7 +192,7 @@ function WorkbenchBody({
 
         {/* 中栏：按模式分支 */}
         <main className="flex flex-col overflow-hidden">
-          <div className="flex-1 overflow-y-auto px-6 py-6">
+          <div ref={scrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto px-6 py-6">
             {mode === "chat" ? (
               state.turns.length === 0 ? (
                 <Hero onPick={(q) => void ask(q, userId)} onSwitchInspect={() => setMode("retrieve")} />

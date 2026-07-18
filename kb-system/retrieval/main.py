@@ -256,6 +256,17 @@ class _Components:
         self.embedder = TEIEmbedder.from_settings(settings)
         self.vector_store = MilvusVectorStore.from_settings(settings)
         self.fulltext_store = ElasticFullTextStore.from_settings(settings)
+        # ES 启动探活（防"上传一个全部消失"事故）：red/不可达时 warning 继续启动（fail-open，
+        # 不阻塞——ES 没起时服务要能拉起，首请求会重试）。之前 red 时完全静默，首请求才 503。
+        log = logging.getLogger(__name__)
+        try:
+            es_health = self.fulltext_store._c().cluster.health()
+            if es_health.get("status") == "red":
+                log.warning(
+                    "⚠ ES 集群状态 red，全文检索/入库可能失败（继续启动）。检查分片分配。"
+                )
+        except Exception as e:
+            log.warning("⚠ ES 探活失败（继续启动，首请求会重试）：%s", e)
         self.reranker = TEIReranker.from_settings(settings)
         self.checker = AclChecker()
         self.cfg = RetrieveConfig.from_settings(settings)

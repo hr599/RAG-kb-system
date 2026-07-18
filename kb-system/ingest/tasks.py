@@ -187,7 +187,18 @@ def _run_pipeline(job_id: str, doc_id: UUID, needs_switch: bool, old_doc_id: UUI
             logger.info("pipeline done job=%s doc=%s", job_id, doc_id)
         except Exception as e:
             session.rollback()
-            # doc.status 已被各步的失败分支设为 failed（parse_one 的 _record_failure 等）
+            # 审视：index_one 抛异常时不设 status（doc 留 chunked，不像 parse_one 有 _record_failure）。
+            # 重新查 doc 标 failed，让持久兜底（进程重启后靠 status 判断）+ /retry 生效。
+            # rollback 后原 doc 引用失效，必须 session.get 重查；标 failed 本身包 try 防掩盖原异常。
+            try:
+                from ingest.models import Document
+
+                doc = session.get(Document, doc_id)
+                if doc is not None and doc.status not in ("failed", "indexed"):
+                    doc.status = "failed"
+                    session.commit()
+            except Exception:
+                logger.warning("标 doc %s failed 失败（job registry 仍记 failed）", doc_id)
             _set_status(job_id, "failed", error=str(e))
             logger.exception("pipeline failed job=%s doc=%s", job_id, doc_id)
         finally:

@@ -39,6 +39,18 @@
   #root {
     height: 100%;
   }
+  /* 锚定 React 挂载点为动态视口高度：100dvh = 浏览器可用区域（已排除任务栏/地址栏），
+     随任务栏显隐动态调整。修输入栏被任务栏遮挡（height:100% 链在桌面端非最大化时
+     算不准，把底部输入栏推到视口外）。老浏览器回退到上面的 height:100%。 */
+  #root {
+    height: 100dvh;
+  }
+  /* 裁剪文档级溢出：只留应用内（Workbench 中栏 overflow-y-auto）一个滚动条，
+     防双滚动条（外层视口 + 内层内容区）。 */
+  body,
+  #root {
+    overflow: hidden;
+  }
   body {
     @apply bg-paper text-ink font-body text-base antialiased;
     font-feature-settings: "tnum" on; /* Mono 数字半角对齐（§1.2） */

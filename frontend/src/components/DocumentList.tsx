@@ -45,8 +45,10 @@ function statusLabel(s: DocStatus): { label: string; variant: "neutral" | "verif
 
 export function DocumentList({ api, isAdmin, currentUserId }: Props) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
-  const [versions, setVersions] = useState<DocumentOut[]>([]);
-  const [loadingVersions, setLoadingVersions] = useState(false);
+  // 审视：versions/loadingVersions 按 doc_id 分键，避免多文档切换/轮询刷新时
+  // 单一 state 互相覆盖（一个文档的请求 finally 设 false 会把另一个在途的也清掉 → 卡在加载中）。
+  const [versionsMap, setVersionsMap] = useState<Record<string, DocumentOut[]>>({});
+  const [loadingMap, setLoadingMap] = useState<Record<string, boolean>>({});
   // 行级操作状态：doc_id → 状态字符串（"xxxing" 表示进行中，其它为错误文案）
   const [opState, setOpState] = useState<Record<string, string>>({});
 
@@ -56,14 +58,14 @@ export function DocumentList({ api, isAdmin, currentUserId }: Props) {
       return;
     }
     setExpandedKey(d.doc_id);
-    setLoadingVersions(true);
+    setLoadingMap((m) => ({ ...m, [d.doc_id]: true }));
     try {
       const v = await listDocumentVersions(d.doc_id);
-      setVersions(v);
+      setVersionsMap((m) => ({ ...m, [d.doc_id]: v }));
     } catch {
-      setVersions([]);
+      setVersionsMap((m) => ({ ...m, [d.doc_id]: [] }));
     } finally {
-      setLoadingVersions(false);
+      setLoadingMap((m) => ({ ...m, [d.doc_id]: false }));
     }
   };
 
@@ -250,16 +252,16 @@ export function DocumentList({ api, isAdmin, currentUserId }: Props) {
                 </div>
               </div>
 
-              {/* 展开版本历史 */}
+              {/* 展开版本历史（按 doc_id 分键取 loading/versions）*/}
               {expanded && (
                 <div className="mt-3 ml-8 border-l border-hairline pl-4">
-                  {loadingVersions ? (
+                  {loadingMap[d.doc_id] ? (
                     <p className="font-mono text-xs text-ink-muted">加载版本历史…</p>
-                  ) : versions.length === 0 ? (
+                  ) : (versionsMap[d.doc_id] ?? []).length === 0 ? (
                     <p className="font-mono text-xs text-ink-muted">无版本历史。</p>
                   ) : (
                     <ul className="space-y-1.5">
-                      {versions.map((v) => {
+                      {(versionsMap[d.doc_id] ?? []).map((v) => {
                         const vst = statusLabel(v.status);
                         return (
                           <li key={v.doc_id} className="flex items-center gap-2">

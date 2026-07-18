@@ -139,3 +139,16 @@ def test_milvus_store_custom_params_via_constructor() -> None:
     assert store._hnsw_m == 48
     assert store._hnsw_ef_construction == 500
     assert store._search_ef_base == 256
+
+
+def test_es_client_retry_config() -> None:
+    """ES 韧性：_c() 构造的 client 配了重试参数（防"上传一个全部消失"事故）。
+    不连真 ES——只验 transport 配置，防未来误删重试参数。
+    注：retry_on_timeout 在 elasticsearch 8.x transport 上实际无效（被 retry_on_status
+    覆盖），故不断言它；只断言生效的 max_retries + retry_on_status。"""
+    from index.es_store import ElasticFullTextStore
+
+    store = ElasticFullTextStore("http://localhost:9200")
+    client = store._c()
+    assert client.transport.max_retries == 3
+    assert {502, 503, 504}.issubset(set(client.transport.retry_on_status))

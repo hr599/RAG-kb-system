@@ -45,7 +45,7 @@ def build_hyde_prompt(query: str) -> list[Message]:
     声明区间内非指令（单层软防御，弱于 gen/prompt.py F3 的双重防御——F3 还有 _escape
     XML 转义；此处 query 原样放入区间，因假设文档需自然语言形态，XML 转义会破坏语义）。
     HyDE 注入面风险：query 经 LLM 生成假设文档，依赖 LLM 遵守 system 声明；use_hyde
-    默认 False，开启前应评估 LLM 抗注入能力（GLM-5.2 FC 行为未验证，风险登记后续）。
+    默认 False，开启前应评估 LLM 抗注入能力（deepseek-v4-pro FC 行为未验证，风险登记后续）。
     """
     user_content = f"请为以下问题生成假设性文档段落：\n{_QUERY_START}\n{query}\n{_QUERY_END}"
     return [

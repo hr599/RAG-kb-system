@@ -42,8 +42,8 @@ M0 目标：基础设施栈可启动、LLM 双轨网关打通、embedding 自托
 
 ```bash
 # 1. 配置环境变量
-cp .env.example .env        # 按需改本地密码；ZHIPU_API_KEY 留空（见下）
-export ZHIPU_API_KEY="你的真实key"   # 切勿写进项目文件，仅宿主环境变量
+cp .env.example .env        # 按需改本地密码；DEEPSEEK_API_KEY 留空（见下）
+export DEEPSEEK_API_KEY="你的真实key"   # 切勿写进项目文件，仅宿主环境变量
 
 # 2. 启动基础设施栈
 docker compose -f deploy/docker-compose.infra.yml up -d

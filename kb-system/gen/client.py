@@ -88,7 +88,7 @@ class LiteLLMGenerator:
     def generate(self, messages: list[Message]) -> str:
         """调 chat-main 生成完整答案（非流式）。
 
-        GLM 系列 max_tokens 需较大（≥512，progress M0 踩坑）。GLM-5.2 是推理模型，
+        DeepSeek 系列 max_tokens 需较大（≥512，progress M0 踩坑）。deepseek-v4-pro 是推理模型，
         小 max_tokens 时 token 全花在 reasoning 上正文为空——此处防御（审视 S2）。
         默认 8192（真跑实测：1024 时 reasoning 耗尽致 content=""；4096 时长推理链会截断正文；
         8192 给正文留足余量），可经 settings.gen_max_tokens 或构造参数调参（审视 rev1）。
@@ -124,7 +124,7 @@ class LiteLLMGenerator:
     async def generate_stream(self, messages: list[Message]) -> AsyncIterator[str]:
         """流式生成（Phase 2c）：async generator，yield 正文 content token。
 
-        GLM-5.2 是推理模型，流式 chunk 的 delta 可能含 reasoning_content（推理过程）和
+        deepseek-v4-pro 是推理模型，流式 chunk 的 delta 可能含 reasoning_content（推理过程）和
         content（正文）两个字段，时序不同（reasoning 通常先吐、可能很长）。用户决策：只推
         正文 content，reasoning_content 丢弃不推前端。
 

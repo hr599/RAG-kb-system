@@ -67,7 +67,7 @@ class OfficeSynthConnector(BaseConnector):
         payload = {
             "model": "chat-cheap",
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 1024,  # GLM 系列需较大 max_tokens
+            "max_tokens": 1024,  # DeepSeek 系列需较大 max_tokens
         }
         base = self.settings.litellm_base_url
         headers = {"Authorization": f"Bearer {self.settings.litellm_master_key}"}

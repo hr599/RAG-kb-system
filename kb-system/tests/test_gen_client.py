@@ -95,7 +95,7 @@ def test_litellm_generator_payload_structure() -> None:
     ]
     assert (
         captured["payload"]["max_tokens"] == 8192
-    )  # GLM-5.2 推理模型需较大（默认 8192，见 config.gen_max_tokens）
+    )  # deepseek-v4-pro 推理模型需较大（默认 8192，见 config.gen_max_tokens）
     assert captured["auth"] == "Bearer sk-test"
 
 
@@ -139,7 +139,7 @@ def test_litellm_generator_raise_on_error() -> None:
         gen.generate([Message(role="user", content="q")])
 
 
-# ── 审视 S2：GLM-5.2 推理模型空 content 防御 ──
+# ── 审视 S2：deepseek-v4-pro 推理模型空 content 防御 ──
 
 
 def test_generator_none_content_raises() -> None:
@@ -299,7 +299,7 @@ async def _collect(agen):  # type: ignore[no-untyped-def]
 def test_litellm_generate_stream_skips_reasoning_content() -> None:
     """Phase 2c：reasoning_content 丢弃不推（用户决策核心守护）。
 
-    GLM-5.2 流式 chunk 可能同时含 reasoning_content（推理过程）和 content（正文）。
+    deepseek-v4-pro 流式 chunk 可能同时含 reasoning_content（推理过程）和 content（正文）。
     generate_stream 只 yield content，reasoning_content 不出现在输出。
     变异验证：若 generate_stream 改成也 yield reasoning_content → 此测试变红。
     """

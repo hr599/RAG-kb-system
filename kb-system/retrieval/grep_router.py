@@ -7,7 +7,7 @@
 
 纯函数、无 IO。设计 §5.3 的 agent tool-calling 形态（@tool grep_documents）经调研确认有
 轻量替代：确定性路由 + ES match_phrase 即可覆盖 M4 DoD（编号类 50 条 ≥95%），不依赖
-LLM function calling（GLM-5.2 推理模型 FC 行为未验证，风险高）。
+LLM function calling（deepseek-v4-pro 推理模型 FC 行为未验证，风险高）。
 
 grep 结果与 BM25+dense 并列进 RRF 融合（retrieval/core.py），三层 ACL 由 search_phrase
 的同款 filter 继承（不绕过）。

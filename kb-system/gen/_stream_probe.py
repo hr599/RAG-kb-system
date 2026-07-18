@@ -1,14 +1,14 @@
 """generate_stream 真跑探针（一次性验证脚本，Phase 2c SSE）。
 
 真跑验证三个核心未知（代码里的假设未经真实验证）：
-    1. GLM-5.2 流式 SSE 的 reasoning_content 在哪个字段？代码假设 delta.reasoning_content，
-       但智谱真实返回可能用 delta.reasoning 或顶级 reasoning_content。
+    1. deepseek-v4-pro 流式 SSE 的 reasoning_content 在哪个字段？代码假设 delta.reasoning_content，
+       但 DeepSeek 真实返回可能用 delta.reasoning 或顶级 reasoning_content。
     2. reasoning 与 content 的时序：reasoning 先吐完再吐正文？还是交错？
     3. 首 token 延迟（reasoning 模型可能首 token 很慢）。
 
-用法（真跑需本机 LiteLLM 容器 + ZHIPU_API_KEY）：
+用法（真跑需本机 LiteLLM 容器 + DEEPSEEK_API_KEY）：
     # 起栈
-    export ZHIPU_API_KEY="你的真实key"
+    export DEEPSEEK_API_KEY="你的真实key"
     docker compose -f deploy/docker-compose.infra.yml up -d litellm redis
 
     # 模式 1：原始 SSE dump（不经过 generate_stream，看真实字段结构）
@@ -17,7 +17,7 @@
     # 模式 2：经 generate_stream（验丢弃 reasoning 后只 yield 正文）
     python -m gen._stream_probe
 
-    # 模式 3：直连智谱（跳过 LiteLLM，--direct 对照）
+    # 模式 3：直连 DeepSeek（跳过 LiteLLM，--direct 对照）
     python -m gen._stream_probe --raw --direct
 """
 
@@ -28,7 +28,7 @@ import asyncio
 import json
 import time
 
-# 触发推理的问句（让 GLM-5.2 吐 reasoning_content，验证字段 + 时序）
+# 触发推理的问句（让 deepseek-v4-pro 吐 reasoning_content，验证字段 + 时序）
 _PROBE_QUERY = "请计算 17 * 23 并解释过程，然后用一句话总结。"
 
 _PROMPT_MESSAGES = [
@@ -40,7 +40,7 @@ _PROMPT_MESSAGES = [
 async def raw_sse_dump(base_url: str, api_key: str, model: str) -> None:
     """模式 1：直接 httpx 流式读原始 SSE，dump 每个 chunk 的完整 JSON。
 
-    不过 generate_stream，直接看 LiteLLM/智谱返回的原始结构——这是验证字段名假设的
+    不过 generate_stream，直接看 LiteLLM/DeepSeek 返回的原始结构——这是验证字段名假设的
     ground truth。重点观察：每个 chunk 的 delta 里有哪些字段（content/reasoning_content/
     role/finish_reason），以及它们的时序。
     """
@@ -144,7 +144,7 @@ async def raw_sse_dump(base_url: str, api_key: str, model: str) -> None:
         if other_reason:
             print(f"  ⚠️ 无 delta.reasoning_content，但有 {other_reason}——代码假设字段名不对！需修")
         else:
-            print("  ℹ️ 无任何 reasoning 字段——GLM-5.2 经 LiteLLM 可能不透传 reasoning")
+            print("  ℹ️ 无任何 reasoning 字段——deepseek-v4-pro 经 LiteLLM 可能不透传 reasoning")
     if t_first_reasoning and t_first_content and t_first_reasoning < t_first_content:
         print("  ⚠️ reasoning 先于 content——首 token 延迟会被 reasoning 拖长（流式体验关注）")
 
@@ -192,19 +192,19 @@ async def via_generate_stream(base_url: str, api_key: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="generate_stream 真跑探针")
     parser.add_argument("--raw", action="store_true", help="原始 SSE dump 模式（不过 generate_stream）")
-    parser.add_argument("--direct", action="store_true", help="直连智谱（跳过 LiteLLM）")
+    parser.add_argument("--direct", action="store_true", help="直连 DeepSeek（跳过 LiteLLM）")
     parser.add_argument("--base-url", default=None, help="覆盖 base_url")
-    parser.add_argument("--api-key", default=None, help="覆盖 api_key（默认从 ZHIPU_API_KEY 读）")
+    parser.add_argument("--api-key", default=None, help="覆盖 api_key（默认从 DEEPSEEK_API_KEY 读）")
     args = parser.parse_args()
 
     import os
 
     if args.direct:
-        base_url = "https://open.bigmodel.cn/api/paas/v4"
-        api_key = args.api_key or os.getenv("ZHIPU_API_KEY", "")
-        model = "glm-5.2"  # 直连用真实模型名
+        base_url = "https://api.deepseek.com"
+        api_key = args.api_key or os.getenv("DEEPSEEK_API_KEY", "")
+        model = "deepseek-v4-pro"  # 直连用真实模型名
         if not api_key:
-            print("错误：--direct 需 ZHIPU_API_KEY 环境变量或 --api-key")
+            print("错误：--direct 需 DEEPSEEK_API_KEY 环境变量或 --api-key")
             return 1
     else:
         try:

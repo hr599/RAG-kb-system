@@ -141,8 +141,8 @@ services:
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     environment:
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-sk-internal-change-me}
-      # 智谱 API key：必须从宿主环境变量注入，:? 表示未设置则启动报错（防呆）
-      - ZHIPU_API_KEY=${ZHIPU_API_KEY:?启动前请在宿主 export ZHIPU_API_KEY（见 deploy/README.md）}
+      # DeepSeek API key：必须从宿主环境变量注入，:? 表示未设置则启动报错（防呆）
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:?启动前请在宿主 export DEEPSEEK_API_KEY（见 deploy/README.md）}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
     ports:

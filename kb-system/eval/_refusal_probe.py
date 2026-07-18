@@ -9,7 +9,7 @@ run_eval 的 refusal_accuracy 测的是**检索层** `retrieve().refused`（返�
 产出**审查表**（每条 trap 的 denied/是否判拒答/answer 片段），一举两用：
 ① 算 DoD 拒答正确率；② 供人工抽查——陷阱是否真"库里无答案"（needs_review）+ 分类是否正确。
 
-用法（连本机映射端口 + LiteLLM 在线，chat-main=GLM-5.2 较慢，30 条约 10-15 min）：
+用法（连本机映射端口 + LiteLLM 在线，chat-main=deepseek-v4-pro 较慢，30 条约 10-15 min）：
     python -m eval._refusal_probe --golden eval/golden/main_llm.jsonl
 """
 
@@ -198,7 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     settings = get_settings()
     session = get_sessionmaker()()
-    generator = LiteLLMGenerator.from_settings(settings)  # chat-main=GLM-5.2（生产生成模型）
+    generator = LiteLLMGenerator.from_settings(settings)  # chat-main=deepseek-v4-pro（生产生成模型）
     cfg = RetrieveConfig.from_settings(settings)
     # 审视 §5.31 🟡1：对齐生产 /chat（_retrieve_for_chat）与 run_eval——grep=auto。
     # refusal 陷阱多用虚构错误码/标准号（grep 敏感），grep 开关改变检索层拒答行为。

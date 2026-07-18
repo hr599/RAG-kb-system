@@ -13,21 +13,21 @@
 
 ```bash
 # 0. 拷贝占位配置（仅本地密码等，绝不含云 API key）
-cp .env.example .env   # 按需改 PG/MinIO/ES 密码；ZHIPU_API_KEY 留空
+cp .env.example .env   # 按需改 PG/MinIO/ES 密码；DEEPSEEK_API_KEY 留空
 
-# 1. 在宿主注入智谱 API key（切勿写进任何项目文件）
-export ZHIPU_API_KEY="你的真实key"
+# 1. 在宿主注入 DeepSeek API key（切勿写进任何项目文件）
+export DEEPSEEK_API_KEY="你的真实key"
 #    持久化（可选，写到家目录而非项目目录）：
-#    echo 'export ZHIPU_API_KEY="你的真实key"' >> ~/.bashrc && source ~/.bashrc
+#    echo 'export DEEPSEEK_API_KEY="你的真实key"' >> ~/.bashrc && source ~/.bashrc
 
-# 2. 启动全栈（compose 自动把 $ZHIPU_API_KEY 透传进 litellm 容器）
+# 2. 启动全栈（compose 自动把 $DEEPSEEK_API_KEY 透传进 litellm 容器）
 docker compose -f deploy/docker-compose.infra.yml up -d
 
 # 3. 查看启动状态（等所有服务变 healthy）
 docker compose -f deploy/docker-compose.infra.yml ps
 ```
 
-> 若未 `export ZHIPU_API_KEY`，第 2 步会直接报错退出（compose 用 `${ZHIPU_API_KEY:?}` 强制要求），避免空 key 静默失败。
+> 若未 `export DEEPSEEK_API_KEY`，第 2 步会直接报错退出（compose 用 `${DEEPSEEK_API_KEY:?}` 强制要求），避免空 key 静默失败。
 
 服务启动有依赖链：`postgres` / `redis` / `minio` / `elasticsearch` / `milvus` 并行起 → `litellm` 等 redis healthy 后起 → `tei-embed` / `tei-rerank` 需下载权重，首次启动较慢（5–15 min）。
 
@@ -35,10 +35,10 @@ docker compose -f deploy/docker-compose.infra.yml ps
 
 | 项 | 做法 |
 |---|---|
-| 真实 `ZHIPU_API_KEY` | 只存在宿主环境变量（`export` 或 `~/.bashrc`），**不写进任何项目文件** |
-| `litellm_config.yaml` | 用 `os.environ/ZHIPU_API_KEY` 占位，运行时读取 |
-| `docker-compose.infra.yml` | 用 `${ZHIPU_API_KEY:?}` 占位 + 防呆，compose 自动透传 |
-| `.env.example` | `ZHIPU_API_KEY=` 留空，仅作文档；`.env` 被 `.gitignore` 忽略 |
+| 真实 `DEEPSEEK_API_KEY` | 只存在宿主环境变量（`export` 或 `~/.bashrc`），**不写进任何项目文件** |
+| `litellm_config.yaml` | 用 `os.environ/DEEPSEEK_API_KEY` 占位，运行时读取 |
+| `docker-compose.infra.yml` | 用 `${DEEPSEEK_API_KEY:?}` 占位 + 防呆，compose 自动透传 |
+| `.env.example` | `DEEPSEEK_API_KEY=` 留空，仅作文档；`.env` 被 `.gitignore` 忽略 |
 | `LITELLM_MASTER_KEY` | 内部网关虚拟 key，默认占位值，生产期替换；非云密钥 |
 
 ---
@@ -52,7 +52,7 @@ M0 实跑验证中确认的要点，已固化在 compose 配置中：
 | 1 | Milvus standalone 嵌入式 etcd panic | 容器反复重启（exit 134），日志 `InitEtcdServer` 空指针 panic | `deploy/embedEtcd.yaml` 挂载到 `/milvus/configs/embedEtcd.yaml`（缺此文件则 etcd 初始化崩溃）+ 配置 `MINIO_BUCKET_NAME/ROOT_PATH` |
 | 2 | LiteLLM 容器无 curl | healthcheck 用 `CMD curl` 失败，服务实际正常却显示 unhealthy | healthcheck 改用 `python -c "import urllib.request..."` 探活 |
 | 3 | BGE-M3 权重首次下载慢 | TEI 首启 5–15 min，因 `model.safetensors` 在 HF 上 404，回退下 `pytorch_model.bin`（~2.4GB） | 现象，非错误；耐心等待或预下权重挂载 |
-| 4 | GLM-5.2 是推理模型 | 小 max_tokens（如 32）会全花在 reasoning，正文为空 | 开发期 chat 调用 max_tokens 建议 ≥512（或生产期换非推理档） |
+| 4 | DeepSeek-v4-pro 是推理模型 | 小 max_tokens（如 32）会全花在 reasoning，正文为空 | 开发期 chat 调用 max_tokens 建议 ≥512（或生产期换非推理档） |
 
 ---
 
@@ -101,10 +101,10 @@ curl http://localhost:4000/v1/chat/completions \
     "messages": [{"role": "user", "content": "说一句话证明链路通了"}],
     "max_tokens": 32
   }'
-# 期望：返回智谱 GLM-5.2 的 chat completion 响应（content 非空）
+# 期望：返回 DeepSeek-v4-pro 的 chat completion 响应（content 非空）
 ```
 
-> 注意：chat-main 走智谱云 API（GLM-5.2），**只允许跑公开语料，禁真实企业数据**（v2 §2.1）。
+> 注意：chat-main 走 DeepSeek 云 API（deepseek-v4-pro），**只允许跑公开语料，禁真实企业数据**（v2 §2.1）。
 
 ### DoD #3：TEI embedding 返回 1024 维向量
 
